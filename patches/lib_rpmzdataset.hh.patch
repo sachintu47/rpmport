@@ -1,0 +1,194 @@
+diff --git a/lib/rpmzdataset.hh b/lib/rpmzdataset.hh
+new file mode 100644
+index 0000000..7bcc7ac
+--- /dev/null
++++ b/lib/rpmzdataset.hh
+@@ -0,0 +1,188 @@
++#ifndef _RPM_ZOS_DATASET_PLAN_HH
++#define _RPM_ZOS_DATASET_PLAN_HH
++
++#include <map>
++#include <set>
++#include <string>
++#include <vector>
++
++#include <rpm/header.h>
++#include <rpm/rpmts.h>
++#include <rpm/rpmtypes.h>
++#include <rpm/rpmutil.h>
++
++struct ZosDatasetAllocation {
++    std::string dsorg = "PO";
++    std::string dsntype = "PDS";
++    std::string recfm = "FB";
++    int lrecl = 80;
++    int blksize = 27920;
++    int primary = 10;
++    int secondary = 5;
++    std::string unit = "CYL";
++    int directoryBlocks = 20;
++    std::string volser;
++    std::string dataclass;
++    std::string storageclass;
++    std::string managementclass;
++
++    bool operator==(const ZosDatasetAllocation &other) const;
++    bool operator!=(const ZosDatasetAllocation &other) const {
++        return !(*this == other);
++    }
++};
++
++struct ZosDatasetMemberInfo {
++    std::string name;
++    std::string payload;
++    std::string digest;
++    long long size = -1;
++};
++
++struct ZosDatasetManifestLibrary {
++    std::string id;
++    std::string role;
++    std::string scope = "package";
++    std::string ownership = "own";
++    std::string dsn;
++    bool hasDsn = false;
++    ZosDatasetAllocation allocation;
++};
++
++struct ZosDatasetManifestMember {
++    std::string library;
++    std::string name;
++    std::string payload;
++    std::string source;
++    std::string encoding;
++};
++
++struct ZosDatasetManifest {
++    int schemaVersion = 0;
++    std::string namespaceName;
++    std::vector<ZosDatasetManifestLibrary> libraries;
++    std::vector<ZosDatasetManifestMember> members;
++};
++
++struct ZosDatasetOwnedMember {
++    std::string name;
++    std::string payload;
++    std::string digest;
++    long long size = -1;
++};
++
++struct ZosDatasetOwnedLibrary {
++    std::string library;
++    std::string role;
++    std::string scope;
++    std::string ownership;
++    std::string dsn;
++    ZosDatasetAllocation allocation;
++    std::vector<ZosDatasetOwnedMember> members;
++};
++
++struct ZosDatasetOwnership {
++    int schemaVersion = 0;
++    std::string root;
++    std::vector<ZosDatasetOwnedLibrary> libraries;
++};
++
++struct ZosDatasetPackage {
++    std::string name;
++    ZosDatasetManifest manifest;
++    ZosDatasetOwnership ownership;
++    bool hasManifest = false;
++    bool hasOwnership = false;
++};
++
++struct ZosDatasetObservation {
++    bool known = false;
++    bool exists = false;
++    std::set<std::string> foreignMembers;
++};
++
++enum class ZosDatasetPlanOpKind {
++    DatasetCreate,
++    DatasetUse,
++    MemberInstall,
++    MemberReplace,
++    MemberRemove,
++    DatasetDrop,
++    DatasetNoop,
++};
++
++struct ZosDatasetPlanOp {
++    ZosDatasetPlanOpKind kind;
++    std::string package;
++    std::string library;
++    std::string role;
++    std::string scope;
++    std::string ownership;
++    std::string dsn;
++    std::string member;
++    std::string payload;
++    std::string digest;
++    long long size = -1;
++    ZosDatasetAllocation allocation;
++    std::string reason;
++};
++
++struct ZosDatasetPlanIssue {
++    std::string code;
++    std::string message;
++    std::string package;
++    std::string package2;
++    std::string dsn;
++    std::string member;
++};
++
++struct ZosDatasetPlan {
++    bool ok = false;
++    std::vector<ZosDatasetPlanOp> operations;
++    std::vector<ZosDatasetPlanIssue> issues;
++};
++
++struct ZosDatasetPlanRequest {
++    std::string root = "PKG";
++    std::vector<ZosDatasetPackage> installed;
++    std::vector<ZosDatasetPackage> install;
++    std::vector<std::string> erase;
++    std::map<std::string, ZosDatasetObservation> observations;
++};
++
++const char *zosDatasetPlanOpName(ZosDatasetPlanOpKind kind);
++
++bool zosDatasetParseManifestJson(const std::string &json,
++                                 ZosDatasetManifest &out,
++                                 std::string &err);
++
++bool zosDatasetParseOwnershipJson(const std::string &json,
++                                  ZosDatasetOwnership &out,
++                                  std::string &err);
++
++bool zosDatasetResolveOwnership(
++        const ZosDatasetManifest &manifest,
++        const std::string &root,
++        const std::map<std::string, ZosDatasetMemberInfo> &memberInfo,
++        ZosDatasetOwnership &out,
++        std::string &err);
++
++std::string zosDatasetOwnershipToJson(const ZosDatasetOwnership &ownership);
++
++RPM_GNUC_INTERNAL
++rpmRC zosDatasetPackageFromHeader(Header h, const std::string &root,
++                                  ZosDatasetPackage &out, std::string &err);
++
++RPM_GNUC_INTERNAL
++rpmRC zosDatasetInstalledPackageFromHeader(Header h, const std::string &root,
++                                           ZosDatasetPackage &out,
++                                           std::string &err);
++
++RPM_GNUC_INTERNAL
++rpmRC zosDatasetLoadInstalled(rpmts ts, const std::string &root,
++                              std::vector<ZosDatasetPackage> &out);
++
++RPM_GNUC_INTERNAL
++ZosDatasetPlan zosDatasetPlanTransaction(const ZosDatasetPlanRequest &request);
++
++#endif /* _RPM_ZOS_DATASET_PLAN_HH */

@@ -1,5 +1,5 @@
 diff --git a/lib/CMakeLists.txt b/lib/CMakeLists.txt
-index 3674d0b..8951aad 100644
+index 79e5d10..ebb34fa 100644
 --- a/lib/CMakeLists.txt
 +++ b/lib/CMakeLists.txt
 @@ -1,4 +1,4 @@
@@ -8,3 +8,11 @@ index 3674d0b..8951aad 100644
  set_target_properties(librpm PROPERTIES
  	VERSION ${RPM_LIBVERSION}
  	SOVERSION ${RPM_SOVERSION}
+@@ -46,6 +46,7 @@ target_sources(librpm PRIVATE
+ 	rpmchroot.cc rpmchroot.hh
+ 	rpmplugins.cc rpmplugins.hh rpmug.cc rpmug.hh
+ 	rpmtriggers.hh rpmtriggers.cc rpmvs.cc rpmvs.hh
++	rpmzdataset.cc rpmzdataset.hh
+ )
+ 
+ if(ENABLE_SQLITE)

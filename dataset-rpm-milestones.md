@@ -143,7 +143,7 @@ that declaration before installation.
 
 ---
 
-## M3 — Ownership and transaction planning model
+## M3 — Ownership and transaction planning model — COMPLETE
 
 **Goal:** RPM can plan dataset/member operations and detect conflicts using
 RPM-owned state only.
@@ -163,9 +163,29 @@ RPM-owned state only.
   deletion of unowned objects.
 
 **Exit criteria**
-- Unit tests cover install/upgrade/erase planning across shared libraries,
+- [x] Unit tests cover install/upgrade/erase planning across shared libraries,
   pre-existing datasets, and conflicting member ownership.
-- Planning never mutates the system and never consults SMP/E.
+- [x] Planning never mutates the system and never consults SMP/E.
+
+**Status:** Complete. Implemented `rpm/lib/rpmzdataset.{hh,cc}` and
+RPM-owned-header/rpmdb discovery:
+- Manifest/ownership JSON parsing and canonical ownership serialization
+  (`RPMTAG_ZOS_DATASET_OWNERSHIP`, schemaVersion 1).
+- Ownership resolution to convention DSNs (`PKG.<namespace>.<ROLE>`,
+  `PKG.<ROLE>`, or explicit use-only DSN).
+- Installed discovery from RPM headers and the rpmdb package iterator.
+- Pure, read-only transaction planner producing `dataset.create`,
+  `dataset.use`, `member.install`, `member.replace`, `member.remove`,
+  `dataset.drop`, and `dataset.noop` operations with reasons and conflict issues:
+  dataset ownership/attribute/foreign conflicts, member content conflicts,
+  foreign member preservation, shared co-ownership and last-owner-safe removal,
+  upgrade obsolete-member removal, and conservative dataset-drop eligibility.
+- No zoslib/dataset I/O, no CSI access, and no SMP/E command execution in the
+  planner.
+- Unit test target `rpmzdataset-test` (77 checks) passes, covering
+  install/upgrade/erase, shared PDS/PDSE, pre-existing `use`, co-ownership,
+  conflicts, foreign-member preservation, allocation mismatch, header parsing,
+  and temp-rpmdb installed discovery.
 
 ---
 
