@@ -1,9 +1,9 @@
 diff --git a/tools/rpmzds-helper.cc b/tools/rpmzds-helper.cc
 new file mode 100644
-index 0000000..88540c1
+index 0000000..6f7e4cd
 --- /dev/null
 +++ b/tools/rpmzds-helper.cc
-@@ -0,0 +1,1348 @@
+@@ -0,0 +1,1494 @@
 +#include "system.h"
 +
 +#include <algorithm>
@@ -810,18 +810,105 @@ index 0000000..88540c1
 +    return makeOk(id, o.str());
 +}
 +
++bool exportMemberToFile(const std::string &dsn, const std::string &member,
++                        const std::string &outPath, const std::string &encoding,
++                        std::string &errorCode, std::string &message) {
++    std::string mpath = memberPath(dsn, member);
++    errno = 0;
++    int fd = open_dataset(mpath.c_str(), O_RDONLY, 0);
++    if (fd < 0) {
++        int oe = errno;
++        errorCode = errnoCode(oe);
++        message = errnoMessage("cannot open member " + dsn + "(" + member + ")", oe);
++        return false;
++    }
++    if (encoding == "binary") {
++        dsio_ccsid_config_t cfg;
++        memset(&cfg, 0, sizeof(cfg));
++        cfg.conversion_enabled = 0;
++        (void)dsio_set_ccsid_config(fd, &cfg);
++    }
++    std::string raw;
++    char buf[65536];
++    bool failed = false;
++    int failErrno = 0;
++    for (;;) {
++        ssize_t n = read_dataset(fd, buf, sizeof(buf));
++        if (n < 0) {
++            failed = true;
++            failErrno = errno ? errno : EIO;
++            break;
++        }
++        if (n == 0) break;
++        raw.append(buf, (size_t)n);
++    }
++    close_dataset(fd);
++    if (failed) {
++        errorCode = errnoCode(failErrno);
++        message = errnoMessage("cannot read member " + dsn + "(" + member + ")", failErrno);
++        return false;
++    }
++    std::string outData;
++    if (encoding == "text") {
++        size_t lineStart = 0;
++        for (size_t i = 0; i <= raw.size(); ++i) {
++            if (i == raw.size() || raw[i] == '\n') {
++                size_t lineEnd = i;
++                while (lineEnd > lineStart && raw[lineEnd - 1] == ' ')
++                    --lineEnd;
++                outData.append(raw, lineStart, lineEnd - lineStart);
++                if (i < raw.size()) outData.push_back('\n');
++                lineStart = i + 1;
++            }
++        }
++    } else {
++        outData = std::move(raw);
++    }
++    errno = 0;
++    int ofd = open(outPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
++    if (ofd < 0) {
++        int oe = errno;
++        errorCode = errnoCode(oe);
++        message = errnoMessage("cannot open backup file '" + outPath + "'", oe);
++        return false;
++    }
++    size_t off = 0;
++    while (off < outData.size()) {
++        ssize_t w = write(ofd, outData.data() + off, outData.size() - off);
++        if (w < 0) {
++            if (errno == EINTR) continue;
++            int oe = errno ? errno : EIO;
++            close(ofd);
++            errorCode = errnoCode(oe);
++            message = errnoMessage("cannot write backup file '" + outPath + "'", oe);
++            return false;
++        }
++        off += (size_t)w;
++    }
++    if (close(ofd) != 0) {
++        int oe = errno ? errno : EIO;
++        errorCode = errnoCode(oe);
++        message = errnoMessage("cannot close backup file '" + outPath + "'", oe);
++        return false;
++    }
++    return true;
++}
++
 +OpResult opMemberWrite(const JValue &op, const std::string &id,
 +                       const std::string &dsn, const std::string &member,
 +                       const std::string &action, PlanOverlay *ov) {
 +    std::string payload;
 +    std::string encoding = "binary";
 +    std::string precondition = "replaceExisting";
++    std::string backupPath;
 +    std::string err;
 +    if (!getStr(op, "payload", "operation", payload, true, err))
 +        return makeError(id, "INVALID_REQUEST", err);
 +    if (!getStr(op, "encoding", "operation", encoding, false, err))
 +        return makeError(id, "INVALID_REQUEST", err);
 +    if (!getStr(op, "precondition", "operation", precondition, false, err))
++        return makeError(id, "INVALID_REQUEST", err);
++    if (!getStr(op, "backup", "operation", backupPath, false, err))
 +        return makeError(id, "INVALID_REQUEST", err);
 +    if (encoding.empty()) encoding = "binary";
 +    if (encoding != "binary" && encoding != "text")
@@ -870,6 +957,16 @@ index 0000000..88540c1
 +        int e = errno;
 +        return makeError(id, errnoCode(e),
 +                         errnoMessage("cannot open payload '" + payload + "'", e));
++    }
++
++    bool backedUp = false;
++    if (exists && !backupPath.empty()) {
++        std::string bec, bmsg;
++        if (!exportMemberToFile(dsn, member, backupPath, encoding, bec, bmsg)) {
++            close(infd);
++            return makeError(id, bec.empty() ? "IO_ERROR" : bec, bmsg);
++        }
++        backedUp = true;
 +    }
 +
 +    std::string mpath = memberPath(dsn, member);
@@ -924,17 +1021,54 @@ index 0000000..88540c1
 +                                      member + ")", failErrno));
 +    }
 +    return makeOk(id, "{\"exists\":true,\"written\":true,\"previousExists\":" +
-+                     boolJson(exists) + ",\"encoding\":" +
++                     boolJson(exists) + ",\"backedUp\":" +
++                     boolJson(backedUp) + ",\"encoding\":" +
 +                     jsonString(encoding) + "}");
++}
++
++OpResult opMemberExport(const JValue &op, const std::string &id,
++                        const std::string &dsn, const std::string &member,
++                        const std::string &action) {
++    std::string payload;
++    std::string encoding = "binary";
++    std::string err;
++    if (!getStr(op, "payload", "operation", payload, true, err))
++        return makeError(id, "INVALID_REQUEST", err);
++    if (!getStr(op, "encoding", "operation", encoding, false, err))
++        return makeError(id, "INVALID_REQUEST", err);
++    if (encoding.empty()) encoding = "binary";
++    if (encoding != "binary" && encoding != "text")
++        return makeError(id, "INVALID_REQUEST",
++                         "invalid member encoding '" + encoding + "'");
++    int e = 0;
++    if (!memberExists(dsn, member, e))
++        return makeError(id, "NOT_FOUND",
++                         "member " + dsn + "(" + member + ") does not exist");
++    if (action != "apply")
++        return makeOk(id, "{\"exists\":true,\"willExport\":true}");
++    std::string ec, msg;
++    if (!exportMemberToFile(dsn, member, payload, encoding, ec, msg))
++        return makeError(id, ec.empty() ? "IO_ERROR" : ec, msg);
++    return makeOk(id, "{\"exists\":true,\"exported\":true}");
 +}
 +
 +OpResult opMemberRemove(const JValue &op, const std::string &id,
 +                        const std::string &dsn, const std::string &member,
 +                        const std::string &action, PlanOverlay *ov) {
 +    std::string missing = "ignore";
++    std::string backupPath;
++    std::string encoding = "binary";
 +    std::string err;
 +    if (!getStr(op, "missing", "operation", missing, false, err))
 +        return makeError(id, "INVALID_REQUEST", err);
++    if (!getStr(op, "backup", "operation", backupPath, false, err))
++        return makeError(id, "INVALID_REQUEST", err);
++    if (!getStr(op, "encoding", "operation", encoding, false, err))
++        return makeError(id, "INVALID_REQUEST", err);
++    if (encoding.empty()) encoding = "binary";
++    if (encoding != "binary" && encoding != "text")
++        return makeError(id, "INVALID_REQUEST",
++                         "invalid member encoding '" + encoding + "'");
 +    if (missing.empty()) missing = "ignore";
 +    if (missing != "ignore" && missing != "error")
 +        return makeError(id, "INVALID_REQUEST",
@@ -963,6 +1097,14 @@ index 0000000..88540c1
 +        }
 +        return makeOk(id, "{\"exists\":true,\"willRemove\":true}");
 +    }
++    bool backedUp = false;
++    if (!backupPath.empty()) {
++        std::string bec, bmsg;
++        if (!exportMemberToFile(dsn, member, backupPath, encoding, bec, bmsg)) {
++            return makeError(id, bec.empty() ? "IO_ERROR" : bec, bmsg);
++        }
++        backedUp = true;
++    }
 +    int de = 0;
 +    if (deleteMemberRetry(dsn, member, de) != 0) {
 +        if (de == 67 || de == ENOENT) {
@@ -977,7 +1119,8 @@ index 0000000..88540c1
 +                         errnoMessage("cannot remove member " + dsn + "(" +
 +                                      member + ")", de));
 +    }
-+    return makeOk(id, "{\"exists\":false,\"removed\":true}");
++    return makeOk(id, "{\"exists\":false,\"removed\":true,\"backedUp\":" +
++                     boolJson(backedUp) + "}");
 +}
 +
 +OpResult opVerifyMember(const JValue &op, const std::string &id,
@@ -1131,7 +1274,8 @@ index 0000000..88540c1
 +    if (opname == "dataset.drop")
 +        return opDatasetDrop(op, id, dsn, action, ov);
 +    if (opname == "member.write" || opname == "member.query" ||
-+        opname == "member.remove" || opname == "verify.member") {
++        opname == "member.remove" || opname == "verify.member" ||
++        opname == "member.export") {
 +        std::string member;
 +        if (!getStr(op, "member", "operation", member, true, err))
 +            return makeError(id, "INVALID_REQUEST", err);
@@ -1144,6 +1288,8 @@ index 0000000..88540c1
 +            return opMemberWrite(op, id, dsn, member, action, ov);
 +        if (opname == "member.remove")
 +            return opMemberRemove(op, id, dsn, member, action, ov);
++        if (opname == "member.export")
++            return opMemberExport(op, id, dsn, member, action);
 +        return opVerifyMember(op, id, dsn, member, action);
 +    }
 +    return makeError(id, "UNSUPPORTED_OPERATION",

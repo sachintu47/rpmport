@@ -1,9 +1,9 @@
 diff --git a/lib/rpmzds.cc b/lib/rpmzds.cc
 new file mode 100644
-index 0000000..88b5705
+index 0000000..3593d7c
 --- /dev/null
 +++ b/lib/rpmzds.cc
-@@ -0,0 +1,872 @@
+@@ -0,0 +1,1086 @@
 +#include "system.h"
 +
 +#include <algorithm>
@@ -18,6 +18,7 @@ index 0000000..88b5705
 +#include <vector>
 +
 +#include <fcntl.h>
++#include <sys/stat.h>
 +#include <sys/wait.h>
 +#include <unistd.h>
 +
@@ -42,21 +43,30 @@ index 0000000..88b5705
 +
 +using namespace rpmzjson;
 +
++enum class ZdsPhase { PreInstall, InstallPkg, ErasePkg };
++
 +struct ZdsTxnOp {
++    ZdsPhase phase = ZdsPhase::PreInstall;
 +    ZosDatasetPlanOpKind kind;
 +    std::string package;
 +    std::string dsn;
 +    std::string member;
++    std::string encoding;
++    std::string backupPath;
++    ZosDatasetAllocation allocation;
 +    std::string helperOp;
 +    bool applied = false;
 +    bool rollbackCreatedMember = false;
 +    bool rollbackCreatedDataset = false;
++    bool rollbackDroppedDataset = false;
++    bool rollbackRestoreMember = false;
 +};
 +
 +struct ZdsTxnContext {
 +    std::string root;
 +    std::string helper;
 +    std::string txnId;
++    std::string backupDir;
 +    std::vector<ZdsTxnOp> ops;
 +    std::map<std::string, std::string> ownershipByPkg;
 +};
@@ -70,6 +80,10 @@ index 0000000..88b5705
 +    bool allocated = false;
 +    bool hasPreviousExists = false;
 +    bool previousExists = false;
++    bool hasBackedUp = false;
++    bool backedUp = false;
++    bool hasDropped = false;
++    bool dropped = false;
 +    std::vector<std::string> members;
 +};
 +
@@ -162,49 +176,70 @@ index 0000000..88b5705
 +    return o.str();
 +}
 +
-+std::string makeHelperOp(rpmts ts, const std::string &id,
-+                         const ZosDatasetPlanOp &op) {
++std::string makeDatasetAllocateOp(const std::string &id, const std::string &dsn,
++                                  const ZosDatasetAllocation &a,
++                                  const std::string &precondition) {
 +    std::ostringstream o;
-+    o << "{\"id\":\"" << jsonEscape(id) << "\"";
-+    switch (op.kind) {
-+        case ZosDatasetPlanOpKind::DatasetCreate:
-+            o << ",\"op\":\"dataset.allocate\""
-+              << ",\"dsn\":\"" << jsonEscape(op.dsn) << "\""
-+              << ",\"precondition\":\"expectAbsentOrCompatible\","
-+              << makeAllocFields(op.allocation);
-+            break;
-+        case ZosDatasetPlanOpKind::DatasetUse:
-+            o << ",\"op\":\"verify.dataset\""
-+              << ",\"dsn\":\"" << jsonEscape(op.dsn) << "\"";
-+            break;
-+        case ZosDatasetPlanOpKind::MemberInstall:
-+        case ZosDatasetPlanOpKind::MemberReplace:
-+            o << ",\"op\":\"member.write\""
-+              << ",\"dsn\":\"" << jsonEscape(op.dsn) << "\""
-+              << ",\"member\":\"" << jsonEscape(op.member) << "\""
-+              << ",\"payload\":\""
-+              << jsonEscape(installedPayloadPath(ts, op.payload)) << "\""
-+              << ",\"encoding\":\""
-+              << jsonEscape(op.encoding.empty() ? "binary" : op.encoding) << "\""
-+              << ",\"precondition\":\"createOrReplace\"";
-+            break;
-+        case ZosDatasetPlanOpKind::MemberRemove:
-+            o << ",\"op\":\"member.remove\""
-+              << ",\"dsn\":\"" << jsonEscape(op.dsn) << "\""
-+              << ",\"member\":\"" << jsonEscape(op.member) << "\""
-+              << ",\"missing\":\"ignore\"";
-+            break;
-+        case ZosDatasetPlanOpKind::DatasetDrop:
-+            o << ",\"op\":\"dataset.drop\""
-+              << ",\"dsn\":\"" << jsonEscape(op.dsn) << "\""
-+              << ",\"precondition\":\"expectEmptyOrSkip\"";
-+            break;
-+        case ZosDatasetPlanOpKind::DatasetNoop:
-+            o << ",\"op\":\"dataset.noop\""
-+              << ",\"dsn\":\"" << jsonEscape(op.dsn) << "\"";
-+            break;
-+    }
++    o << "{\"id\":\"" << jsonEscape(id)
++      << "\",\"op\":\"dataset.allocate\",\"dsn\":\""
++      << jsonEscape(dsn) << "\",\"precondition\":\""
++      << jsonEscape(precondition) << "\","
++      << makeAllocFields(a) << "}";
++    return o.str();
++}
++
++std::string makeDatasetDropOp(const std::string &id, const std::string &dsn,
++                              const std::string &precondition) {
++    std::ostringstream o;
++    o << "{\"id\":\"" << jsonEscape(id)
++      << "\",\"op\":\"dataset.drop\",\"dsn\":\""
++      << jsonEscape(dsn) << "\",\"precondition\":\""
++      << jsonEscape(precondition) << "\"}";
++    return o.str();
++}
++
++std::string makeMemberWriteOp(const std::string &id, const std::string &dsn,
++                              const std::string &member, const std::string &payload,
++                              const std::string &encoding,
++                              const std::string &precondition,
++                              const std::string &backupPath = "") {
++    std::ostringstream o;
++    o << "{\"id\":\"" << jsonEscape(id)
++      << "\",\"op\":\"member.write\",\"dsn\":\""
++      << jsonEscape(dsn) << "\",\"member\":\""
++      << jsonEscape(member) << "\",\"payload\":\""
++      << jsonEscape(payload) << "\",\"encoding\":\""
++      << jsonEscape(encoding.empty() ? "binary" : encoding)
++      << "\",\"precondition\":\"" << jsonEscape(precondition) << "\"";
++    if (!backupPath.empty())
++        o << ",\"backup\":\"" << jsonEscape(backupPath) << "\"";
 +    o << "}";
++    return o.str();
++}
++
++std::string makeMemberRemoveOp(const std::string &id, const std::string &dsn,
++                               const std::string &member, const std::string &missing,
++                               const std::string &encoding,
++                               const std::string &backupPath = "") {
++    std::ostringstream o;
++    o << "{\"id\":\"" << jsonEscape(id)
++      << "\",\"op\":\"member.remove\",\"dsn\":\""
++      << jsonEscape(dsn) << "\",\"member\":\""
++      << jsonEscape(member) << "\",\"missing\":\""
++      << jsonEscape(missing) << "\",\"encoding\":\""
++      << jsonEscape(encoding.empty() ? "binary" : encoding) << "\"";
++    if (!backupPath.empty())
++        o << ",\"backup\":\"" << jsonEscape(backupPath) << "\"";
++    o << "}";
++    return o.str();
++}
++
++std::string makeVerifyDatasetSimpleOp(const std::string &id,
++                                      const std::string &dsn) {
++    std::ostringstream o;
++    o << "{\"id\":\"" << jsonEscape(id)
++      << "\",\"op\":\"verify.dataset\",\"dsn\":\""
++      << jsonEscape(dsn) << "\"}";
 +    return o.str();
 +}
 +
@@ -350,6 +385,18 @@ index 0000000..88b5705
 +                        r.previousExists = v->b;
 +                    }
 +                }
++                if (const JValue *v = field(*data, "backedUp")) {
++                    if (v->type == JValue::BOOL) {
++                        r.hasBackedUp = true;
++                        r.backedUp = v->b;
++                    }
++                }
++                if (const JValue *v = field(*data, "dropped")) {
++                    if (v->type == JValue::BOOL) {
++                        r.hasDropped = true;
++                        r.dropped = v->b;
++                    }
++                }
 +                if (const JValue *mv = field(*data, "members")) {
 +                    if (mv->type == JValue::ARR) {
 +                        for (const auto &item : mv->arr)
@@ -456,23 +503,35 @@ index 0000000..88b5705
 +                r.hasPreviousExists && !r.previousExists) {
 +                ctxOp.rollbackCreatedMember = true;
 +            }
++            if ((ctxOp.kind == ZosDatasetPlanOpKind::MemberInstall ||
++                 ctxOp.kind == ZosDatasetPlanOpKind::MemberReplace ||
++                 ctxOp.kind == ZosDatasetPlanOpKind::MemberRemove) &&
++                r.hasBackedUp && r.backedUp && !ctxOp.backupPath.empty()) {
++                ctxOp.rollbackRestoreMember = true;
++            }
++            if (ctxOp.kind == ZosDatasetPlanOpKind::DatasetDrop &&
++                r.hasDropped && r.dropped) {
++                ctxOp.rollbackDroppedDataset = true;
++            }
 +        }
 +    }
 +    return rc;
 +}
 +
-+bool matchCreate(const ZdsTxnOp &op, const std::string &) {
-+    return op.kind == ZosDatasetPlanOpKind::DatasetCreate;
++bool matchPreInstall(const ZdsTxnOp &op, const std::string &) {
++    return op.phase == ZdsPhase::PreInstall &&
++           op.kind != ZosDatasetPlanOpKind::DatasetUse &&
++           op.kind != ZosDatasetPlanOpKind::DatasetNoop;
 +}
 +
 +bool matchInstall(const ZdsTxnOp &op, const std::string &pkg) {
-+    if (op.package != pkg) return false;
++    if (op.phase != ZdsPhase::InstallPkg || op.package != pkg) return false;
 +    return op.kind == ZosDatasetPlanOpKind::MemberInstall ||
 +           op.kind == ZosDatasetPlanOpKind::MemberReplace;
 +}
 +
 +bool matchErase(const ZdsTxnOp &op, const std::string &pkg) {
-+    if (op.package != pkg) return false;
++    if (op.phase != ZdsPhase::ErasePkg || op.package != pkg) return false;
 +    return op.kind == ZosDatasetPlanOpKind::MemberRemove ||
 +           op.kind == ZosDatasetPlanOpKind::DatasetDrop;
 +}
@@ -616,28 +675,158 @@ index 0000000..88b5705
 +    ctx->txnId = "rpm-" + std::to_string((unsigned long long)rpmtsGetTid(ts));
 +    ctx->ownershipByPkg = std::move(ownershipByPkg);
 +
-+    std::vector<std::string> preflightOps;
++    std::string backupBase = expandMacroString("%{?_zds_backup_dir}");
++    if (backupBase.empty()) backupBase = "/tmp";
++    while (backupBase.size() > 1 && backupBase.back() == '/') backupBase.pop_back();
++    ctx->backupDir = backupBase + "/rpm-zds-backup-" + ctx->txnId + "-" +
++                     std::to_string((long long)getpid());
++    if (mkdir(ctx->backupDir.c_str(), 0700) != 0 && errno != EEXIST) {
++        rpmlog(RPMLOG_ERR, _("cannot create z/OS dataset backup dir %s: %s\n"),
++               ctx->backupDir.c_str(), strerror(errno));
++        delete ctx;
++        return RPMRC_FAIL;
++    }
++
++    int opCounter = 0;
++    int backupCounter = 0;
++    auto nextId = [&]() { return "op" + std::to_string(opCounter++); };
++    auto nextBackup = [&]() {
++        return ctx->backupDir + "/b" + std::to_string(backupCounter++);
++    };
++    auto addOp = [&](ZdsTxnOp co) { ctx->ops.push_back(std::move(co)); };
++
 +    for (size_t i = 0; i < plan.operations.size(); ++i) {
 +        const ZosDatasetPlanOp &op = plan.operations[i];
 +        if (op.kind == ZosDatasetPlanOpKind::DatasetNoop) continue;
-+        std::string id = "op" + std::to_string(i);
-+        std::string helperOp = makeHelperOp(ts, id, op);
-+        preflightOps.push_back(helperOp);
-+        ZdsTxnOp ctxOp;
-+        ctxOp.kind = op.kind;
-+        ctxOp.package = op.package;
-+        ctxOp.dsn = op.dsn;
-+        ctxOp.member = op.member;
-+        ctxOp.helperOp = std::move(helperOp);
-+        ctx->ops.push_back(std::move(ctxOp));
++        std::string enc = op.encoding.empty() ? "binary" : op.encoding;
++        if (op.kind == ZosDatasetPlanOpKind::DatasetMigrate) {
++            const ZosDatasetOwnedLibrary *oldLib = nullptr;
++            for (const auto &ip : req.installed) {
++                if (ip.name != op.package) continue;
++                for (const auto &il : ip.ownership.libraries) {
++                    if (il.dsn == op.dsn) { oldLib = &il; break; }
++                }
++                if (oldLib) break;
++            }
++            if (!oldLib) {
++                rpmlog(RPMLOG_ERR,
++                       _("z/OS dataset migration: cannot find installed library for %s in package %s\n"),
++                       op.dsn.c_str(), op.package.c_str());
++                rmdir(ctx->backupDir.c_str());
++                delete ctx;
++                return RPMRC_FAIL;
++            }
++            std::vector<std::pair<ZosDatasetOwnedMember, std::string>> backups;
++            for (const auto &om : oldLib->members) {
++                std::string menc = om.encoding.empty() ? "binary" : om.encoding;
++                std::string bpath = nextBackup();
++                backups.push_back({om, bpath});
++                ZdsTxnOp co;
++                co.phase = ZdsPhase::PreInstall;
++                co.kind = ZosDatasetPlanOpKind::MemberRemove;
++                co.package = op.package;
++                co.dsn = op.dsn;
++                co.member = om.name;
++                co.encoding = menc;
++                co.backupPath = bpath;
++                co.allocation = op.oldAllocation;
++                co.helperOp = makeMemberRemoveOp(nextId(), op.dsn, om.name,
++                                                 "error", menc, bpath);
++                addOp(std::move(co));
++            }
++            {
++                ZdsTxnOp co;
++                co.phase = ZdsPhase::PreInstall;
++                co.kind = ZosDatasetPlanOpKind::DatasetDrop;
++                co.package = op.package;
++                co.dsn = op.dsn;
++                co.allocation = op.oldAllocation;
++                co.helperOp = makeDatasetDropOp(nextId(), op.dsn, "expectEmpty");
++                addOp(std::move(co));
++            }
++            {
++                ZdsTxnOp co;
++                co.phase = ZdsPhase::PreInstall;
++                co.kind = ZosDatasetPlanOpKind::DatasetCreate;
++                co.package = op.package;
++                co.dsn = op.dsn;
++                co.allocation = op.allocation;
++                co.helperOp = makeDatasetAllocateOp(nextId(), op.dsn,
++                                                    op.allocation, "expectAbsent");
++                addOp(std::move(co));
++            }
++            for (const auto &bm : backups) {
++                const auto &om = bm.first;
++                std::string menc = om.encoding.empty() ? "binary" : om.encoding;
++                ZdsTxnOp co;
++                co.phase = ZdsPhase::PreInstall;
++                co.kind = ZosDatasetPlanOpKind::MemberReplace;
++                co.package = op.package;
++                co.dsn = op.dsn;
++                co.member = om.name;
++                co.encoding = menc;
++                co.allocation = op.allocation;
++                co.helperOp = makeMemberWriteOp(nextId(), op.dsn, om.name,
++                                                bm.second, menc,
++                                                "createOrReplace", "");
++                addOp(std::move(co));
++            }
++            continue;
++        }
++        ZdsTxnOp co;
++        co.package = op.package;
++        co.dsn = op.dsn;
++        co.member = op.member;
++        co.encoding = enc;
++        co.allocation = op.allocation;
++        co.kind = op.kind;
++        switch (op.kind) {
++            case ZosDatasetPlanOpKind::DatasetCreate:
++                co.phase = ZdsPhase::PreInstall;
++                co.helperOp = makeDatasetAllocateOp(nextId(), op.dsn, op.allocation,
++                                                    "expectAbsentOrCompatible");
++                break;
++            case ZosDatasetPlanOpKind::DatasetUse:
++                co.phase = ZdsPhase::PreInstall;
++                co.helperOp = makeVerifyDatasetSimpleOp(nextId(), op.dsn);
++                break;
++            case ZosDatasetPlanOpKind::MemberInstall:
++            case ZosDatasetPlanOpKind::MemberReplace:
++                co.phase = ZdsPhase::InstallPkg;
++                co.backupPath = nextBackup();
++                co.helperOp = makeMemberWriteOp(
++                    nextId(), op.dsn, op.member,
++                    installedPayloadPath(ts, op.payload), enc,
++                    "createOrReplace", co.backupPath);
++                break;
++            case ZosDatasetPlanOpKind::MemberRemove:
++                co.phase = ZdsPhase::ErasePkg;
++                co.backupPath = nextBackup();
++                co.helperOp = makeMemberRemoveOp(nextId(), op.dsn, op.member,
++                                                 "ignore", enc, co.backupPath);
++                break;
++            case ZosDatasetPlanOpKind::DatasetDrop:
++                co.phase = ZdsPhase::ErasePkg;
++                co.helperOp = makeDatasetDropOp(nextId(), op.dsn,
++                                                "expectEmptyOrSkip");
++                break;
++            default:
++                break;
++        }
++        if (!co.helperOp.empty()) addOp(std::move(co));
 +    }
++
++    std::vector<std::string> preflightOps;
++    for (const auto &co : ctx->ops) preflightOps.push_back(co.helperOp);
 +    if (preflightOps.empty()) {
++        rmdir(ctx->backupDir.c_str());
 +        delete ctx;
 +        return RPMRC_OK;
 +    }
 +
 +    rpmRC rc = invokeHelper(ts, ctx, "plan", preflightOps, "preflight");
 +    if (rc != RPMRC_OK) {
++        rmdir(ctx->backupDir.c_str());
 +        delete ctx;
 +        return rc;
 +    }
@@ -648,7 +837,7 @@ index 0000000..88b5705
 +rpmRC rpmzdsTxnApplyCreates(rpmts ts) {
 +    if (!ts || !ts->zdsTxn) return RPMRC_OK;
 +    ZdsTxnContext *ctx = static_cast<ZdsTxnContext *>(ts->zdsTxn);
-+    return applyOpsForFilter(ts, ctx, matchCreate, "", "allocate");
++    return applyOpsForFilter(ts, ctx, matchPreInstall, "", "pre-install");
 +}
 +
 +rpmRC rpmzdsTxnApplyInstall(rpmts ts, rpmte te) {
@@ -684,35 +873,60 @@ index 0000000..88b5705
 +void rpmzdsTxnEnd(rpmts ts, bool success) {
 +    if (!ts || !ts->zdsTxn) return;
 +    ZdsTxnContext *ctx = static_cast<ZdsTxnContext *>(ts->zdsTxn);
++    bool rollbackOk = true;
 +    if (!success) {
-+        std::vector<std::string> rollbackOps;
++        std::vector<std::string> removeCreatedMembers;
++        std::vector<std::string> dropCreatedDatasets;
++        std::vector<std::string> recreateDatasets;
++        std::vector<std::string> restoreMembers;
 +        int rbIndex = 0;
++        auto nextRb = [&]() { return "rb" + std::to_string(rbIndex++); };
 +        for (auto it = ctx->ops.rbegin(); it != ctx->ops.rend(); ++it) {
 +            if (!it->applied) continue;
 +            if (it->rollbackCreatedMember && !it->dsn.empty() && !it->member.empty()) {
-+                std::ostringstream o;
-+                o << "{\"id\":\"rb" << rbIndex++
-+                  << "\",\"op\":\"member.remove\",\"dsn\":\""
-+                  << jsonEscape(it->dsn) << "\",\"member\":\""
-+                  << jsonEscape(it->member)
-+                  << "\",\"missing\":\"ignore\"}";
-+                rollbackOps.push_back(o.str());
++                removeCreatedMembers.push_back(
++                    makeMemberRemoveOp(nextRb(), it->dsn, it->member,
++                                       "ignore", "binary", ""));
 +            }
 +            if (it->rollbackCreatedDataset && !it->dsn.empty()) {
-+                std::ostringstream o;
-+                o << "{\"id\":\"rb" << rbIndex++
-+                  << "\",\"op\":\"dataset.drop\",\"dsn\":\""
-+                  << jsonEscape(it->dsn)
-+                  << "\",\"precondition\":\"expectEmptyOrSkip\"}";
-+                rollbackOps.push_back(o.str());
++                dropCreatedDatasets.push_back(
++                    makeDatasetDropOp(nextRb(), it->dsn, "expectEmptyOrSkip"));
++            }
++            if (it->rollbackDroppedDataset && !it->dsn.empty()) {
++                recreateDatasets.push_back(
++                    makeDatasetAllocateOp(nextRb(), it->dsn, it->allocation,
++                                          "expectAbsent"));
++            }
++            if (it->rollbackRestoreMember && !it->backupPath.empty() &&
++                !it->dsn.empty() && !it->member.empty()) {
++                restoreMembers.push_back(
++                    makeMemberWriteOp(nextRb(), it->dsn, it->member,
++                                      it->backupPath,
++                                      it->encoding.empty() ? "binary" : it->encoding,
++                                      "createOrReplace", ""));
 +            }
 +        }
++        std::vector<std::string> rollbackOps;
++        for (auto &o : removeCreatedMembers) rollbackOps.push_back(std::move(o));
++        for (auto &o : dropCreatedDatasets) rollbackOps.push_back(std::move(o));
++        for (auto &o : recreateDatasets) rollbackOps.push_back(std::move(o));
++        for (auto &o : restoreMembers) rollbackOps.push_back(std::move(o));
 +        if (!rollbackOps.empty()) {
 +            rpmlog(RPMLOG_NOTICE,
-+                   _("z/OS dataset transaction failed; rolling back %zu newly created object operation(s)\n"),
++                   _("z/OS dataset transaction failed; rolling back %zu operation(s)\n"),
 +                   rollbackOps.size());
-+            (void)invokeHelper(ts, ctx, "apply", rollbackOps, "rollback");
++            rollbackOk = (invokeHelper(ts, ctx, "apply", rollbackOps, "rollback") == RPMRC_OK);
 +        }
++    }
++    if (success || rollbackOk) {
++        for (const auto &op : ctx->ops) {
++            if (!op.backupPath.empty()) unlink(op.backupPath.c_str());
++        }
++        rmdir(ctx->backupDir.c_str());
++    } else if (!ctx->backupDir.empty()) {
++        rpmlog(RPMLOG_ERR,
++               _("z/OS dataset rollback failed; backup files retained in %s\n"),
++               ctx->backupDir.c_str());
 +    }
 +    delete ctx;
 +    ts->zdsTxn = nullptr;

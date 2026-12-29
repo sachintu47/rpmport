@@ -304,7 +304,7 @@ transaction control.
   committed, rollback removes newly created first member and drops newly
   created dataset.
 - Best-effort rollback tracks only newly created members/datasets
-  (`previousExists=false`, `allocated=true`); overwrite rollback remains M7.
+  (`previousExists=false`, `allocated=true`); overwrite restore was added in M7.
 
 ---
 
@@ -360,11 +360,43 @@ transaction control.
 
 ## Later / optional (not required for MVP core)
 
-### M7 — Backup/rollback and upgrade migration (RPM-native)
+### M7 — Backup/rollback and upgrade migration (RPM-native) — COMPLETE
 - Integrated backup of replaced members/datasets at transaction time.
 - Rollback of failed or explicitly reverted transactions.
 - Safe dataset attribute migration/reallocation policies during upgrade.
 - Keeps RPM DB as sole control state.
+
+**Status:** Complete.
+- Added helper backup/export primitives:
+  - `member.export` operation copies a dataset member to a USS backup file
+    (`binary` exact or `text` normalized records);
+  - `member.write`/`member.remove` accept optional `backup` path and export
+    existing member content before overwrite/removal; responses report
+    `backedUp`/`previousExists`.
+- Added RPM transaction backup/rollback context:
+  - creates transient `%_zds_backup_dir` transaction directory (default
+    `/tmp/rpm-zds-backup-<tid>-<pid>`),
+  - backs up overwritten/removed members before mutation,
+  - tracks created/removed/overwritten members and created/dropped datasets,
+  - rollback order: remove created members, drop created datasets, recreate
+    dropped datasets with recorded allocation, restore backed-up members,
+  - cleans backup files/dir after commit or successful rollback; retains/logs
+    directory if rollback fails.
+- Safe attribute migration on upgrade:
+  - M3 planner emits `dataset.migrate` only for package-owned dataset with no
+    other package references; shared-referenced migration fails with
+    `DATASET_MIGRATION_CONFLICT`;
+  - helper preflight verifies no foreign members before migration;
+  - migration backs up old members, drops/reallocates dataset, restores members,
+    then normal member replace/remove operations proceed;
+  - rollback restores old dataset attributes and member content.
+- Added `tests/test-rpmzds-m7.sh` covering:
+  - successful attribute migration (4096 -> 8192) during upgrade with member
+    replacement/new member and backup cleanup,
+  - failed upgrade after migration + overwrite restores old dataset attributes
+    and old member content, keeps v1.0 installed, cleans backups,
+  - `member.export` binary round-trip.
+- All M3–M6 regression suites continue to pass.
 
 ### M8 — Optional offline SMP/E interoperability adapter
 - Import MCS/RELFILE metadata into an RPM manifest at build/import time.

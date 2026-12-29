@@ -1,9 +1,9 @@
 diff --git a/lib/rpmzdataset.cc b/lib/rpmzdataset.cc
 new file mode 100644
-index 0000000..233c582
+index 0000000..9a7b4e6
 --- /dev/null
 +++ b/lib/rpmzdataset.cc
-@@ -0,0 +1,1383 @@
+@@ -0,0 +1,1410 @@
 +#include "system.h"
 +
 +#include <algorithm>
@@ -338,6 +338,7 @@ index 0000000..233c582
 +const char *zosDatasetPlanOpName(ZosDatasetPlanOpKind kind) {
 +    switch (kind) {
 +        case ZosDatasetPlanOpKind::DatasetCreate: return "dataset.create";
++        case ZosDatasetPlanOpKind::DatasetMigrate: return "dataset.migrate";
 +        case ZosDatasetPlanOpKind::DatasetUse: return "dataset.use";
 +        case ZosDatasetPlanOpKind::MemberInstall: return "member.install";
 +        case ZosDatasetPlanOpKind::MemberReplace: return "member.replace";
@@ -1068,20 +1069,43 @@ index 0000000..233c582
 +                }
 +            }
 +            if (oldOwn) {
-+                if (oldOwn->allocation != lib.allocation) {
-+                    addIssue(plan, "DATASET_ATTRIBUTE_MISMATCH",
-+                             "dataset '" + dsn +
-+                             "' allocation differs from installed RPM-owned attributes",
-+                             pkg.name, "", dsn);
-+                    conflict = true;
-+                }
 +                if (obs && obs->known && !obs->exists) {
 +                    addIssue(plan, "DATASET_NOT_FOUND",
 +                             "RPM-owned dataset '" + dsn + "' does not exist",
 +                             pkg.name, "", dsn);
 +                    conflict = true;
 +                }
-+                if (!conflict) {
++                if (oldOwn->allocation != lib.allocation) {
++                    bool otherRef = false;
++                    for (const auto &ref : installedLibsByDsn[dsn]) {
++                        if (ref.pkg->name != pkg.name) { otherRef = true; break; }
++                    }
++                    if (!otherRef) {
++                        for (const auto &ref : incomingLibsByDsn[dsn]) {
++                            if (ref.pkg->name != pkg.name) { otherRef = true; break; }
++                        }
++                    }
++                    if (otherRef) {
++                        addIssue(plan, "DATASET_MIGRATION_CONFLICT",
++                                 "cannot migrate dataset '" + dsn +
++                                 "' while other packages reference it",
++                                 pkg.name, "", dsn);
++                        conflict = true;
++                    } else if (!conflict) {
++                        ZosDatasetPlanOp op;
++                        op.kind = ZosDatasetPlanOpKind::DatasetMigrate;
++                        op.package = pkg.name;
++                        op.library = lib.library;
++                        op.role = lib.role;
++                        op.scope = lib.scope;
++                        op.ownership = lib.ownership;
++                        op.dsn = dsn;
++                        op.allocation = lib.allocation;
++                        op.oldAllocation = oldOwn->allocation;
++                        op.reason = "migrate package-owned dataset allocation with member backup/restore";
++                        plan.operations.push_back(std::move(op));
++                    }
++                } else if (!conflict) {
 +                    ZosDatasetPlanOp op;
 +                    op.kind = ZosDatasetPlanOpKind::DatasetUse;
 +                    op.package = pkg.name;
@@ -1211,6 +1235,8 @@ index 0000000..233c582
 +                op.ownership = lib.ownership;
 +                op.dsn = lib.dsn;
 +                op.member = mem.name;
++                op.encoding = mem.encoding;
++                op.allocation = lib.allocation;
 +                op.reason = upgraded
 +                    ? "obsolete member on upgrade; last RPM owner"
 +                    : "erase member; last RPM owner";
@@ -1365,14 +1391,15 @@ index 0000000..233c582
 +    auto kindOrder = [](ZosDatasetPlanOpKind k) {
 +        switch (k) {
 +            case ZosDatasetPlanOpKind::DatasetCreate: return 0;
-+            case ZosDatasetPlanOpKind::DatasetUse: return 1;
-+            case ZosDatasetPlanOpKind::MemberInstall: return 2;
-+            case ZosDatasetPlanOpKind::MemberReplace: return 3;
-+            case ZosDatasetPlanOpKind::MemberRemove: return 4;
-+            case ZosDatasetPlanOpKind::DatasetDrop: return 5;
-+            case ZosDatasetPlanOpKind::DatasetNoop: return 6;
++            case ZosDatasetPlanOpKind::DatasetMigrate: return 1;
++            case ZosDatasetPlanOpKind::DatasetUse: return 2;
++            case ZosDatasetPlanOpKind::MemberInstall: return 3;
++            case ZosDatasetPlanOpKind::MemberReplace: return 4;
++            case ZosDatasetPlanOpKind::MemberRemove: return 5;
++            case ZosDatasetPlanOpKind::DatasetDrop: return 6;
++            case ZosDatasetPlanOpKind::DatasetNoop: return 7;
 +        }
-+        return 7;
++        return 8;
 +    };
 +    std::sort(plan.operations.begin(), plan.operations.end(),
 +              [&](const ZosDatasetPlanOp &a, const ZosDatasetPlanOp &b) {

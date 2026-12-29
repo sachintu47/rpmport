@@ -9,6 +9,9 @@ after M6 (MVP complete). Normative schema and ownership rules remain in
 - `%_zds_root` — dataset root qualifier; default `PKG`.
 - `%_zds_helper` — path to `rpmzds-helper`; default is the installed bindir
   helper (`LIBRPMALIAS_EXECPATH/rpmzds-helper`) or `RPM_ZDS_HELPER` env var.
+- `%_zds_backup_dir` — parent directory for transient transaction backups;
+  default `/tmp`. RPM creates a per-transaction `rpm-zds-backup-*` subdirectory
+  and removes it after commit or successful rollback.
 
 Package-owned DSNs resolve to:
 
@@ -45,8 +48,22 @@ Explicit DSNs are permitted only for `scope=shared, ownership=use`.
   - drops a dataset only if RPM-owned, unreferenced, and empty after removals;
   - if foreign members remain, removes owned members and retains the dataset;
   - `ownership=use` datasets are never dropped.
-- Failed transactions roll back newly created members and datasets (best
-  effort). Restoring overwritten content is deferred to M7.
+- Failed transactions roll back:
+  - newly created members and datasets (remove/drop),
+  - overwritten members (restore from transaction backup),
+  - removed members and dropped datasets (recreate dataset allocation and
+    restore members from transaction backups).
+- Transaction backups are transient files under `%_zds_backup_dir`; they are
+  cleaned up after commit or successful rollback. If rollback itself fails, the
+  backup directory is retained and its path is logged for operator recovery.
+- Attribute migration on upgrade:
+  - safe migration is allowed when the dataset is package-owned and no other
+    installed/incoming package references it;
+  - RPM backs up all owned members, drops the old dataset, allocates the new
+    dataset with the new attributes, restores members, then applies normal
+    member replacements/removals;
+  - migration is rejected with `DATASET_MIGRATION_CONFLICT` if another package
+    references the dataset, or by helper preflight if foreign members exist.
 
 ## Query
 

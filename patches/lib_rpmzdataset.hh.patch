@@ -1,9 +1,9 @@
 diff --git a/lib/rpmzdataset.hh b/lib/rpmzdataset.hh
 new file mode 100644
-index 0000000..d4af393
+index 0000000..42fd199
 --- /dev/null
 +++ b/lib/rpmzdataset.hh
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,192 @@
 +#ifndef _RPM_ZOS_DATASET_PLAN_HH
 +#define _RPM_ZOS_DATASET_PLAN_HH
 +
@@ -110,6 +110,7 @@ index 0000000..d4af393
 +
 +enum class ZosDatasetPlanOpKind {
 +    DatasetCreate,
++    DatasetMigrate,
 +    DatasetUse,
 +    MemberInstall,
 +    MemberReplace,
@@ -132,6 +133,7 @@ index 0000000..d4af393
 +    std::string digest;
 +    long long size = -1;
 +    ZosDatasetAllocation allocation;
++    ZosDatasetAllocation oldAllocation;
 +    std::string reason;
 +};
 +
