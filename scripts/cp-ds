@@ -1,0 +1,212 @@
+#!/bin/sh
+#
+# cp-ds -- copy one z/OS dataset/member into an RPM payload staging file
+#
+# Build-time helper for RPM packages. Uses the base z/OS /bin/cp native dataset
+# support. This is NOT used by RPM transactions or runtime dataset installation.
+#
+# The copy is done into a temporary file in the destination directory and renamed
+# into place only after cp, chmod, and optional tagging succeed.
+
+set -u
+
+PROG=${0##*/}
+CP=${CP_DS_CP:-/bin/cp}
+CHTAG=${CP_DS_CHTAG:-/bin/chtag}
+
+usage() {
+    cat <<EOF
+Usage: $PROG [options] <dataset-spec> <destination-file>
+
+Copy a z/OS sequential dataset or PDS/PDSE member into a normal UNIX file for
+RPM payload staging.
+
+Arguments:
+  <dataset-spec>      Dataset specification understood by z/OS cp, e.g.
+                      "//'HLQ.PDS(MEMBER)'" or "//'HLQ.SEQ.DATA'"
+  <destination-file>  Existing parent directory; destination file path.
+                      Must not be a z/OS dataset path or a directory.
+
+Options:
+  --format binary|text|auto|record
+                      Copy format (default: binary).
+                        binary -> -B (exact bytes; default)
+                        text   -> -T (z/OS text handling)
+                        auto   -> let cp detect/use its default
+                        record -> -F rec (record-prefix format)
+  --mode MODE         Octal mode for destination file (default: 0644).
+  --tag none|binary|text
+                      Optional post-copy chtag operation (default: none).
+  --ccsid CCSID       CCSID for --tag text.
+  -h, --help          Show this help.
+
+Environment:
+  CP_DS_CP     Override cp path (default /bin/cp)
+  CP_DS_CHTAG  Override chtag path (default /bin/chtag)
+EOF
+}
+
+die() {
+    printf '%s: error: %s\n' "$PROG" "$*" >&2
+    exit 2
+}
+
+format=binary
+mode=0644
+tag=none
+ccsid=
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --format)
+            [ $# -ge 2 ] || die "--format requires an argument"
+            format=$2
+            shift 2
+            ;;
+        --format=*)
+            format=${1#--format=}
+            shift
+            ;;
+        --mode)
+            [ $# -ge 2 ] || die "--mode requires an argument"
+            mode=$2
+            shift 2
+            ;;
+        --mode=*)
+            mode=${1#--mode=}
+            shift
+            ;;
+        --tag)
+            [ $# -ge 2 ] || die "--tag requires an argument"
+            tag=$2
+            shift 2
+            ;;
+        --tag=*)
+            tag=${1#--tag=}
+            shift
+            ;;
+        --ccsid)
+            [ $# -ge 2 ] || die "--ccsid requires an argument"
+            ccsid=$2
+            shift 2
+            ;;
+        --ccsid=*)
+            ccsid=${1#--ccsid=}
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            die "unknown option: $1 (use --help)"
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+[ $# -eq 2 ] || {
+    usage >&2
+    exit 2
+}
+
+src=$1
+dest=$2
+
+case "$format" in
+    binary|text|auto|record) ;;
+    *) die "invalid --format '$format' (expected binary|text|auto|record)" ;;
+esac
+
+case "$tag" in
+    none|binary|text) ;;
+    *) die "invalid --tag '$tag' (expected none|binary|text)" ;;
+esac
+
+case "$mode" in
+    [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) ;;
+    *) die "invalid --mode '$mode' (expected 3 or 4 octal digits)" ;;
+esac
+
+[ -n "$ccsid" ] && [ "$tag" != "text" ] && die "--ccsid requires --tag text"
+if [ -n "$ccsid" ]; then
+    case "$ccsid" in
+        ''|*[!0-9]*) die "invalid --ccsid '$ccsid' (expected numeric CCSID)" ;;
+    esac
+fi
+
+case "$src" in
+    //*) ;;
+    *) die "source must be a z/OS dataset specification beginning with //" ;;
+esac
+case "$src" in
+    *'
+'*) die "source must not contain a newline" ;;
+esac
+
+case "$dest" in
+    //*) die "destination must be a UNIX file path, not a dataset specification" ;;
+    */) die "destination must be a file path, not a directory ending in /" ;;
+    '') die "destination must not be empty" ;;
+    -*) die "destination must not begin with '-'" ;;
+esac
+
+dest_parent=$(dirname "$dest")
+[ -d "$dest_parent" ] || die "destination parent directory does not exist: $dest_parent"
+[ ! -d "$dest" ] || die "destination is a directory: $dest"
+
+if [ ! -x "$CP" ]; then
+    cp_cmd=$(command -v "$CP" 2>/dev/null || true)
+    [ -n "$cp_cmd" ] || die "cp executable not found: $CP"
+    CP=$cp_cmd
+fi
+
+if [ "$tag" != "none" ] && [ ! -x "$CHTAG" ]; then
+    chtag_cmd=$(command -v "$CHTAG" 2>/dev/null || true)
+    [ -n "$chtag_cmd" ] || die "chtag executable not found: $CHTAG"
+    CHTAG=$chtag_cmd
+fi
+
+tmp="${dest}.cpds.$$"
+rm -f "$tmp"
+cleanup() {
+    [ -n "${tmp:-}" ] && rm -f "$tmp"
+}
+trap cleanup EXIT HUP INT TERM
+
+set -- "$CP" -U
+case "$format" in
+    binary) set -- "$@" -B ;;
+    text)   set -- "$@" -T ;;
+    auto)   ;;
+    record) set -- "$@" -F rec ;;
+esac
+set -- "$@" "$src" "$tmp"
+
+"$@" || exit $?
+
+chmod "$mode" "$tmp" || exit $?
+
+case "$tag" in
+    none) ;;
+    binary)
+        "$CHTAG" -b "$tmp" || exit $?
+        ;;
+    text)
+        if [ -n "$ccsid" ]; then
+            "$CHTAG" -t -c "$ccsid" "$tmp" || exit $?
+        else
+            "$CHTAG" -t "$tmp" || exit $?
+        fi
+        ;;
+esac
+
+mv -f "$tmp" "$dest" || exit $?
+tmp=
+exit 0

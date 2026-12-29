@@ -1,0 +1,104 @@
+diff --git a/build/parsePreamble.cc b/build/parsePreamble.cc
+index 30e7004..64795d7 100644
+--- a/build/parsePreamble.cc
++++ b/build/parsePreamble.cc
+@@ -14,6 +14,7 @@
+ #include <rpm/rpmfileutil.h>
+ #include "rpmbuild_internal.hh"
+ #include "rpmbuild_misc.hh"
++#include "zos-dataset.hh"
+ #include "debug.h"
+ 
+ #define SKIPSPACE(s) { while (*(s) && risspace(*(s))) (s)++; }
+@@ -268,6 +269,11 @@ static int parseTagNumber(const char *line, uint32_t *snum)
+ 
+ int addSource(rpmSpec spec, int specline, const char *srcname, rpmTagVal tag)
+ {
++    if (srcname && srcname[0] == '/' && srcname[1] == '/') {
++	rpmlog(RPMLOG_ERR, _("line %d: dataset sources must be declared in the z/OS dataset manifest, not Source/Patch: %s\n"),
++	       spec->lineNum, srcname);
++	return RPMRC_FAIL;
++    }
+     struct Source *p;
+     int flag = 0;
+     int nonum = 1; /* assume autonumbering */
+@@ -1258,7 +1264,29 @@ int parsePreamble(rpmSpec spec, int initialPackage, enum parseStages stage)
+ 	    linep = spec->line;
+ 	    SKIPSPACE(linep);
+ 	    if (*linep != '\0') {
+-		if (findPreambleTag(spec, &p, &macro, lang, sizeof(lang))) {
++		const char *zosDir = "%zos_dataset_manifest";
++		size_t zosDirLen = strlen(zosDir);
++		if (!rstrncasecmp(linep, zosDir, zosDirLen) &&
++		    (linep[zosDirLen] == '\0' || risspace((unsigned char)linep[zosDirLen]))) {
++		    if (!initialPackage || pkg != spec->packages) {
++			rpmlog(RPMLOG_ERR, _("line %d: %s is only allowed in the main package preamble\n"),
++			       spec->lineNum, zosDir);
++			goto exit;
++		    }
++		    if (pkg->zosManifestPath) {
++			rpmlog(RPMLOG_ERR, _("line %d: %s specified more than once\n"),
++			       spec->lineNum, zosDir);
++			goto exit;
++		    }
++		    const char *argp = linep + zosDirLen;
++		    SKIPSPACE(argp);
++		    if (*argp == '\0') {
++			rpmlog(RPMLOG_ERR, _("line %d: %s requires a manifest path\n"),
++			       spec->lineNum, zosDir);
++			goto exit;
++		    }
++		    pkg->zosManifestPath = xstrdup(argp);
++		} else if (findPreambleTag(spec, &p, &macro, lang, sizeof(lang))) {
+ 		    if (spec->lineNum == 1 &&
+ 			(unsigned char)(spec->line[0]) == 0xed &&
+ 			(unsigned char)(spec->line[1]) == 0xab &&
+@@ -1270,18 +1298,19 @@ int parsePreamble(rpmSpec spec, int initialPackage, enum parseStages stage)
+ 		    rpmlog(RPMLOG_ERR, _("line %d: Unknown tag: %s\n"),
+ 				spec->lineNum, spec->line);
+ 		    goto exit;
+-		}
+-		if (stage == PARSE_GENERATED && p->prebuildonly) {
+-		    rpmlog(RPMLOG_ERR, _("line %d: Tag not allowed after build is done: %s\n"),
+-			   spec->lineNum, spec->line);
+-		    goto exit;
+-		}
+-		if (handlePreambleTag(spec, stage, pkg, p->tag, macro, lang)) {
+-		    goto exit;
+-		}
+-		if (spec->BANames && !spec->recursing) {
+-		    res = PART_BUILDARCHITECTURES;
+-		    goto exit;
++		} else {
++		    if (stage == PARSE_GENERATED && p->prebuildonly) {
++			rpmlog(RPMLOG_ERR, _("line %d: Tag not allowed after build is done: %s\n"),
++			       spec->lineNum, spec->line);
++			goto exit;
++		    }
++		    if (handlePreambleTag(spec, stage, pkg, p->tag, macro, lang)) {
++			goto exit;
++		    }
++		    if (spec->BANames && !spec->recursing) {
++			res = PART_BUILDARCHITECTURES;
++			goto exit;
++		    }
+ 		}
+ 	    }
+ 	    if ((rc =
+@@ -1346,6 +1375,16 @@ int parsePreamble(rpmSpec spec, int initialPackage, enum parseStages stage)
+ 			    "%{dirname:%{buildroot}}", RMIL_GLOBAL, 0);
+     }
+ 
++    if (initialPackage && pkg == spec->packages && pkg->zosManifestPath) {
++	char *mpath = pkg->zosManifestPath;
++	pkg->zosManifestPath = NULL;
++	if (zosDatasetProcessManifest(spec, pkg, mpath) != RPMRC_OK) {
++	    free(mpath);
++	    goto exit;
++	}
++	free(mpath);
++    }
++
+     /* XXX Skip valid arch check if not building binary package */
+     if (!(spec->flags & RPMSPEC_ANYARCH) && checkForValidArchitectures(spec)) {
+ 	goto exit;

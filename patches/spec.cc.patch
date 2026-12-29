@@ -1,0 +1,22 @@
+diff --git a/build/spec.cc b/build/spec.cc
+index b173e4c..f682c6c 100644
+--- a/build/spec.cc
++++ b/build/spec.cc
+@@ -17,6 +17,7 @@
+ #include "rpmbuild_internal.hh"
+ 
+ #include "debug.h"
++#include "zos-dataset.hh"
+ 
+ #define SKIPSPACE(s) { while (*(s) && risspace(*(s))) (s)++; }
+ 
+@@ -151,6 +152,9 @@ Package freePackage(Package pkg)
+     pkg->removePostfixes = argvFree(pkg->removePostfixes);
+     pkg->cpioList = rpmfilesFree(pkg->cpioList);
+     pkg->dpaths = argvFree(pkg->dpaths);
++    pkg->zosManifestPath = _free(pkg->zosManifestPath);
++    zosDatasetFree(pkg->zosDataset);
++    pkg->zosDataset = nullptr;
+ 
+     pkg->icon = freeSources(pkg->icon);
+     freeTriggerFiles(pkg->triggerFiles);

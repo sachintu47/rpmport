@@ -1,0 +1,68 @@
+diff --git a/build/zos-dataset.hh b/build/zos-dataset.hh
+new file mode 100644
+index 0000000..9f174e9
+--- /dev/null
++++ b/build/zos-dataset.hh
+@@ -0,0 +1,62 @@
++#ifndef _RPM_ZOS_DATASET_HH
++#define _RPM_ZOS_DATASET_HH
++
++#include "rpmbuild_internal.hh"
++
++#include <string>
++#include <vector>
++
++struct ZosDatasetLibrary {
++    std::string id;
++    std::string role;
++    std::string scope;
++    std::string ownership;
++    std::string dsn; /* empty unless explicit legacy DSN */
++    bool hasDsn = false;
++    std::string dsorg;
++    std::string dsntype;
++    std::string recfm;
++    int lrecl = 0;
++    int blksize = 0;
++    int primary = 0;
++    int secondary = 0;
++    std::string unit;
++    int directoryBlocks = 0;
++    std::string volser;
++    std::string dataclass;
++    std::string storageclass;
++    std::string managementclass;
++};
++
++struct ZosDatasetMember {
++    std::string library;
++    std::string name;
++    std::string source;     /* dataset spec if member comes from a dataset */
++    std::string payload;    /* relative RPM payload path (derived for source) */
++    std::string encoding;
++    bool hasSource = false;
++    bool hasPayload = false;
++    std::string snapshotPath; /* build-time snapshot file for source members */
++};
++
++struct ZosDataset {
++    std::string canonicalJson;
++    std::vector<ZosDatasetLibrary> libraries;
++    std::vector<ZosDatasetMember> members;
++};
++
++RPM_GNUC_INTERNAL
++rpmRC zosDatasetProcessManifest(rpmSpec spec, Package pkg, const char *path);
++
++RPM_GNUC_INTERNAL
++rpmRC zosDatasetStageMembers(rpmSpec spec, Package pkg, const char *buildroot,
++                             std::vector<std::string> &stagedPaths);
++
++RPM_GNUC_INTERNAL
++rpmRC zosDatasetValidateFiles(Package pkg,
++                              const std::vector<std::string> &cpioPaths);
++
++RPM_GNUC_INTERNAL
++void zosDatasetFree(ZosDataset *ds);
++
++#endif /* _RPM_ZOS_DATASET_HH */

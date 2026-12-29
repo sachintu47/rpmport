@@ -1,5 +1,5 @@
 diff --git a/build/CMakeLists.txt b/build/CMakeLists.txt
-index 0f561ab..d85b220 100644
+index 0f561ab..68d9334 100644
 --- a/build/CMakeLists.txt
 +++ b/build/CMakeLists.txt
 @@ -1,4 +1,4 @@
@@ -8,7 +8,15 @@ index 0f561ab..d85b220 100644
  set_target_properties(librpmbuild PROPERTIES
  	VERSION ${RPM_LIBVERSION}
  	SOVERSION ${RPM_SOVERSION}
-@@ -57,4 +57,4 @@ if (OpenMP_C_FOUND)
+@@ -11,6 +11,7 @@ target_sources(librpmbuild PRIVATE
+ 	parsePolicies.cc policies.cc
+ 	rpmbuild_internal.hh rpmbuild_misc.hh
+ 	speclua.cc
++	zos-dataset.cc zos-dataset.hh
+ )
+ 
+ target_include_directories(librpmbuild
+@@ -57,4 +58,4 @@ if (OpenMP_C_FOUND)
  	target_link_libraries(librpmbuild PRIVATE OpenMP::OpenMP_CXX)
  endif()
  

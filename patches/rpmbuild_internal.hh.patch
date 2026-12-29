@@ -1,0 +1,22 @@
+diff --git a/build/rpmbuild_internal.hh b/build/rpmbuild_internal.hh
+index 9101f55..da64860 100644
+--- a/build/rpmbuild_internal.hh
++++ b/build/rpmbuild_internal.hh
+@@ -121,6 +121,7 @@ struct Source * next;
+ };
+ 
+ typedef struct Package_s * Package;
++struct ZosDataset;
+ 
+ /** \ingroup rpmbuild
+  * The structure used to store values parsed from a spec file.
+@@ -220,6 +221,9 @@ struct Package_s {
+     char *filename;
+     rpmRC rc;
+ 
++    char *zosManifestPath;
++    ZosDataset *zosDataset;
++
+     Package next;
+ };
+ 

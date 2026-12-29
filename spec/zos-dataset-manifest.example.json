@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "namespace": "BRW",
+  "libraries": [
+    {
+      "role": "LOAD"
+    },
+    {
+      "role": "AUTHLOAD"
+    },
+    {
+      "role": "SAMP",
+      "scope": "shared"
+    }
+  ],
+  "members": [
+    {
+      "library": "LOAD",
+      "name": "BRWMAIN",
+      "source": "//'BUILD.BRW.LOAD(BRWMAIN)'",
+      "encoding": "binary"
+    },
+    {
+      "library": "AUTHLOAD",
+      "name": "BRWAUTH",
+      "source": "//'BUILD.BRW.AUTHLOAD(BRWAUTH)'",
+      "encoding": "binary"
+    },
+    {
+      "library": "SAMP",
+      "name": "BRWSAMP",
+      "source": "//'SACHINT.TEST.COBOL(BRWSAMP)'",
+      "encoding": "text"
+    }
+  ]
+}

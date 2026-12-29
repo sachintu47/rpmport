@@ -1,5 +1,5 @@
 diff --git a/build/files.cc b/build/files.cc
-index 8689ae3..f42dec6 100644
+index 8689ae3..6093008 100644
 --- a/build/files.cc
 +++ b/build/files.cc
 @@ -24,7 +24,7 @@
@@ -11,7 +11,15 @@ index 8689ae3..f42dec6 100644
  #include <rpm/argv.h>
  #include <rpm/rpmfc.h>
  #include <rpm/rpmfileutil.h>	/* rpmDoDigest() */
-@@ -95,6 +95,7 @@ struct FileListRec_s {
+@@ -37,6 +37,7 @@
+ #include "rpmfi_internal.hh"	/* XXX fi->apath */
+ #include "rpmbuild_internal.hh"
+ #include "rpmbuild_misc.hh"
++#include "zos-dataset.hh"
+ 
+ #include "debug.h"
+ #include <libgen.h>
+@@ -95,6 +96,7 @@ struct FileListRec_s {
  #define	fl_rdev	fl_st.st_rdev
  #define	fl_size	fl_st.st_size
  #define	fl_mtime fl_st.st_mtime
@@ -19,7 +27,7 @@ index 8689ae3..f42dec6 100644
  
      char *diskPath;		/* get file from here       */
      char *cpioPath;		/* filename in cpio archive */
-@@ -1101,6 +1102,10 @@ static void genCpioListAndHeader(FileList fl, rpmSpec spec, Package pkg, int isS
+@@ -1101,6 +1103,10 @@ static void genCpioListAndHeader(FileList fl, rpmSpec spec, Package pkg, int isS
      std::sort(fl->files.begin(), fl->files.end());
      
      pkg->dpaths = (char **)xmalloc((fl->files.size() + 1) * sizeof(*pkg->dpaths));
@@ -30,7 +38,7 @@ index 8689ae3..f42dec6 100644
  
      /* Generate the header. */
      for (i = 0, flp = fl->files.data(); i < fl->files.size(); i++, flp++) {
-@@ -1112,7 +1117,6 @@ static void genCpioListAndHeader(FileList fl, rpmSpec spec, Package pkg, int isS
+@@ -1112,7 +1118,6 @@ static void genCpioListAndHeader(FileList fl, rpmSpec spec, Package pkg, int isS
  
  	    /* Two entries for the same file found, merge the entries. */
  	    /* Note that an %exclude is a duplication of a file reference */
@@ -38,7 +46,7 @@ index 8689ae3..f42dec6 100644
  	    /* file flags */
  	    flp[1].flags |= flp->flags;	
  
-@@ -1185,6 +1189,20 @@ static void genCpioListAndHeader(FileList fl, rpmSpec spec, Package pkg, int isS
+@@ -1185,6 +1190,20 @@ static void genCpioListAndHeader(FileList fl, rpmSpec spec, Package pkg, int isS
  	    rpm_off_t rsize32 = (rpm_off_t)flp->fl_size;
  	    headerPutUint32(h, RPMTAG_FILESIZES, &rsize32, 1);
  	}
@@ -59,7 +67,7 @@ index 8689ae3..f42dec6 100644
  	/* Excludes and dupes have been filtered out by now. */
  	if (isLinkable(flp->fl_mode)) {
  	    if (flp->fl_nlink == 1 || !seenHardLink(fl->files, flp, &fileid)) {
-@@ -1204,10 +1222,6 @@ static void genCpioListAndHeader(FileList fl, rpmSpec spec, Package pkg, int isS
+@@ -1204,10 +1223,6 @@ static void genCpioListAndHeader(FileList fl, rpmSpec spec, Package pkg, int isS
  	    headerPutUint32(h, RPMTAG_FILEMTIMES, &rtime, 1);
  	}
  
@@ -70,7 +78,7 @@ index 8689ae3..f42dec6 100644
  	{   rpm_rdev_t rrdev = (rpm_rdev_t) flp->fl_rdev;
  	    headerPutUint16(h, RPMTAG_FILERDEVS, &rrdev, 1);
  	}
-@@ -1280,6 +1294,20 @@ static void genCpioListAndHeader(FileList fl, rpmSpec spec, Package pkg, int isS
+@@ -1280,6 +1295,20 @@ static void genCpioListAndHeader(FileList fl, rpmSpec spec, Package pkg, int isS
      }
      pkg->dpaths[npaths] = NULL;
  
@@ -91,7 +99,7 @@ index 8689ae3..f42dec6 100644
      /* Use 64bit sizes always on v6, on older only if required. */
      if (spec->rpmformat < 6 && totalFileSize < UINT32_MAX) {
  	rpm_off_t totalsize = totalFileSize;
-@@ -1403,7 +1431,6 @@ static rpmRC addFile(FileList fl, const char * diskPath,
+@@ -1403,7 +1432,6 @@ static rpmRC addFile(FileList fl, const char * diskPath,
      const char *fileUname;
      const char *fileGname;
      rpmRC rc = RPMRC_FAIL; /* assume failure */
@@ -99,7 +107,7 @@ index 8689ae3..f42dec6 100644
      /* Strip trailing slash. The special case of '/' path is handled below. */
      if (dp.size() > 0 && dp.back() == '/')
  	dp.pop_back();
-@@ -1487,7 +1514,7 @@ static rpmRC addFile(FileList fl, const char * diskPath,
+@@ -1487,7 +1515,7 @@ static rpmRC addFile(FileList fl, const char * diskPath,
  	return recurseDir(fl, diskPath);
      }
  
@@ -108,7 +116,7 @@ index 8689ae3..f42dec6 100644
  
      /* Explicit %attr() always wins */
      if (fl->cur.ar.ar_fmodestr) {
-@@ -1684,7 +1711,9 @@ static rpmRC processMetadataFile(Package pkg, FileList fl,
+@@ -1684,7 +1712,9 @@ static rpmRC processMetadataFile(Package pkg, FileList fl,
      rc = RPMRC_OK;
  
      if (absolute)
@@ -118,7 +126,7 @@ index 8689ae3..f42dec6 100644
  
  exit:
      free(apkt);
-@@ -2198,7 +2227,9 @@ static rpmRC processBinaryFile(Package pkg, FileList fl, const char * fileName,
+@@ -2198,7 +2228,9 @@ static rpmRC processBinaryFile(Package pkg, FileList fl, const char * fileName,
  	goto exit;
  
      for (i = 0; i < argc; i++)
@@ -128,7 +136,42 @@ index 8689ae3..f42dec6 100644
      argvFree(argv);
  
  exit:
-@@ -2612,7 +2643,6 @@ static rpmRC processPackageFiles(rpmSpec spec, rpmBuildPkgFlags pkgFlags,
+@@ -2571,9 +2603,34 @@ static rpmRC processPackageFiles(rpmSpec spec, rpmBuildPkgFlags pkgFlags,
+ 	free(docs);
+     }
+ 
++    if (!pkg->fileList)
++	pkg->fileList = argvNew();
+     addPackageFileList (&fl, pkg, &pkg->fileList,
+ 			&specialDoc, &specialLic, 1);
+ 
++    if (pkg->zosDataset) {
++	FileEntryFree(&fl.cur);
++	std::vector<std::string> zosStaged;
++	if (zosDatasetStageMembers(spec, pkg, fl.buildRoot, zosStaged) != RPMRC_OK) {
++	    fl.processingFailed = 1;
++	    goto exit;
++	}
++	for (auto const &zp : zosStaged) {
++	    if (processBinaryFile(pkg, &fl, zp.c_str(), 1) != RPMRC_OK) {
++		fl.processingFailed = 1;
++		goto exit;
++	    }
++	}
++	std::vector<std::string> cpioPaths;
++	cpioPaths.reserve(fl.files.size());
++	for (auto const &fr : fl.files)
++	    cpioPaths.emplace_back(fr.cpioPath ? fr.cpioPath : "");
++	if (zosDatasetValidateFiles(pkg, cpioPaths) != RPMRC_OK) {
++	    fl.processingFailed = 1;
++	    goto exit;
++	}
++    }
++
+     /* Now process special docs and licenses if present */
+     if (specialDoc)
+ 	processSpecialDir(spec, pkg, &fl, specialDoc, didInstall, test);
+@@ -2612,7 +2669,6 @@ static rpmRC processPackageFiles(rpmSpec spec, rpmBuildPkgFlags pkgFlags,
      /* Verify that file attributes scope over hardlinks correctly. */
      if (checkHardLinks(fl.files) && spec->rpmformat < 6)
  	(void) rpmlibNeedsFeature(pkg, "PartialHardlinkSets", "4.0.4-1");
@@ -136,3 +179,12 @@ index 8689ae3..f42dec6 100644
      genCpioListAndHeader(&fl, spec, pkg, 0);
  
  exit:
+@@ -3130,7 +3186,7 @@ rpmRC processBinaryFiles(rpmSpec spec, rpmBuildPkgFlags pkgFlags,
+ 	    maindbg = NULL;	/* all normal packages processed */
+ 	}
+ 
+-	if (pkg->fileList == NULL)
++	if (pkg->fileList == NULL && pkg->zosDataset == NULL)
+ 	    continue;
+ 
+ 	nvr = headerGetAsString(pkg->header, RPMTAG_NVRA);

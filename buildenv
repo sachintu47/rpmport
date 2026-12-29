@@ -23,6 +23,9 @@ export USE_CLANG_WRAPPER=1
 export ZOPEN_BOOTSTRAP="skip"  ## Bootstrap program to run (defaults to './bootstrap')
 export ZOPEN_CONFIGURE="cmake" ## Configuration program to run (defaults to './configure')
 
+# Dataset-enabled zoslib: RPM now uses dataset header mappings and links libzoslib_ds.
+export ZOPEN_ZOSLIB_DATASET=1
+
 export ZOPEN_RUNTIME_DEPS="file bash gpg rpmconfig"
 export ZOPEN_BUILDTIME_DEPS="libgcrypt lua popt sqlite zlib bzip2 zstd gettext"
 export ZOPEN_NAME="rpm-${RPM_VERSION}"
@@ -103,5 +106,6 @@ cat <<EOF
 RPM_CONFIGDIR|set|PROJECT_ROOT/../../rpmconfig/rpmconfig/lib/rpm
 MAGIC|set|PROJECT_ROOT/../../file/file/share/misc/magic.mgc
 RPM_POPTEXEC_PATH|set|PROJECT_ROOT/bin
+ZOSLIB_DATASET_SUPPORT|set|YES
 EOF
 }
