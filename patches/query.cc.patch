@@ -1,0 +1,24 @@
+diff --git a/lib/query.cc b/lib/query.cc
+index 724789d..a81f5ea 100644
+--- a/lib/query.cc
++++ b/lib/query.cc
+@@ -3,6 +3,7 @@
+  * Display tag values from package metadata.
+  */
+ 
++#include "rpmzds.hh"
+ #include "system.h"
+ 
+ #include <string>
+@@ -112,6 +113,11 @@ int showQueryPackage(QVA_t qva, rpmts ts, Header h)
+ 	}
+     }
+ 
++    if (qva->qva_flags & QUERY_FOR_ZDSN) {
++	rpmzdsQueryHeader(h);
++	return 0;
++    }
++
+     /* Inclusion flags traditionally imply list mode */
+     if (qva->qva_incattr)
+ 	qva->qva_flags |= QUERY_FOR_LIST;

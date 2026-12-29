@@ -1,9 +1,9 @@
 diff --git a/lib/rpmzds.cc b/lib/rpmzds.cc
 new file mode 100644
-index 0000000..c4a3ed9
+index 0000000..88b5705
 --- /dev/null
 +++ b/lib/rpmzds.cc
-@@ -0,0 +1,651 @@
+@@ -0,0 +1,872 @@
 +#include "system.h"
 +
 +#include <algorithm>
@@ -12,6 +12,7 @@ index 0000000..c4a3ed9
 +#include <cstdlib>
 +#include <cstring>
 +#include <map>
++#include <set>
 +#include <sstream>
 +#include <string>
 +#include <vector>
@@ -69,6 +70,7 @@ index 0000000..c4a3ed9
 +    bool allocated = false;
 +    bool hasPreviousExists = false;
 +    bool previousExists = false;
++    std::vector<std::string> members;
 +};
 +
 +struct HelperResponse {
@@ -348,6 +350,13 @@ index 0000000..c4a3ed9
 +                        r.previousExists = v->b;
 +                    }
 +                }
++                if (const JValue *mv = field(*data, "members")) {
++                    if (mv->type == JValue::ARR) {
++                        for (const auto &item : mv->arr)
++                            if (item.type == JValue::STR)
++                                r.members.push_back(item.str);
++                    }
++                }
 +            }
 +        }
 +        resp.results.push_back(std::move(r));
@@ -466,6 +475,59 @@ index 0000000..c4a3ed9
 +    if (op.package != pkg) return false;
 +    return op.kind == ZosDatasetPlanOpKind::MemberRemove ||
 +           op.kind == ZosDatasetPlanOpKind::DatasetDrop;
++}
++
++bool invokeStandaloneHelper(const std::string &helper,
++                            const std::string &action,
++                            const std::string &txnId,
++                            const std::vector<std::string> &ops,
++                            HelperResponse &resp) {
++    if (ops.empty()) return true;
++    std::string request = makeHelperRequest(action, txnId, ops);
++    std::string raw, err;
++    int exitCode = -1;
++    if (!runHelperProcess(helper, request, raw, exitCode, err)) {
++        rpmlog(RPMLOG_ERR, _("z/OS dataset %s: %s\n"), action.c_str(), err.c_str());
++        return false;
++    }
++    resp = parseHelperResponse(raw);
++    if (!resp.parsed) {
++        rpmlog(RPMLOG_ERR, _("z/OS dataset %s: %s\n"), action.c_str(),
++               resp.parseError.c_str());
++        return false;
++    }
++    return true;
++}
++
++std::string makeVerifyDatasetOp(const std::string &id,
++                                const ZosDatasetOwnedLibrary &lib) {
++    std::ostringstream o;
++    o << "{\"id\":\"" << jsonEscape(id)
++      << "\",\"op\":\"verify.dataset\",\"dsn\":\""
++      << jsonEscape(lib.dsn) << "\",\"dsorg\":\""
++      << jsonEscape(lib.allocation.dsorg) << "\",\"dsntype\":\""
++      << jsonEscape(lib.allocation.dsntype) << "\",\"recfm\":\""
++      << jsonEscape(lib.allocation.recfm) << "\",\"lrecl\":"
++      << lib.allocation.lrecl << ",\"blksize\":"
++      << lib.allocation.blksize << "}";
++    return o.str();
++}
++
++std::string makeVerifyMemberOp(const std::string &id,
++                               const ZosDatasetOwnedLibrary &lib,
++                               const ZosDatasetOwnedMember &mem) {
++    std::ostringstream o;
++    o << "{\"id\":\"" << jsonEscape(id)
++      << "\",\"op\":\"verify.member\",\"dsn\":\""
++      << jsonEscape(lib.dsn) << "\",\"member\":\""
++      << jsonEscape(mem.name) << "\",\"encoding\":\""
++      << jsonEscape(mem.encoding.empty() ? "binary" : mem.encoding) << "\"";
++    if (!mem.digest.empty())
++        o << ",\"digest\":\"" << jsonEscape(mem.digest) << "\"";
++    if (mem.size >= 0)
++        o << ",\"size\":" << mem.size;
++    o << "}";
++    return o.str();
 +}
 +
 +} /* anonymous namespace */
@@ -654,4 +716,163 @@ index 0000000..c4a3ed9
 +    }
 +    delete ctx;
 +    ts->zdsTxn = nullptr;
++}
++
++void rpmzdsQueryHeader(Header h) {
++    if (!h) return;
++    const std::string root = getDatasetRoot();
++    ZosDatasetPackage pkg;
++    std::string err;
++    rpmRC rc = zosDatasetInstalledPackageFromHeader(h, root, pkg, err);
++    if (rc == RPMRC_NOTFOUND) return;
++    if (rc != RPMRC_OK) {
++        rpmlog(RPMLOG_ERR, _("cannot read z/OS dataset metadata: %s\n"),
++               err.c_str());
++        return;
++    }
++    if (!pkg.hasOwnership) return;
++    for (const auto &lib : pkg.ownership.libraries) {
++        rpmlog(RPMLOG_NOTICE,
++               _("Dataset: %s (role=%s, scope=%s, ownership=%s)\n"),
++               lib.dsn.c_str(), lib.role.c_str(), lib.scope.c_str(),
++               lib.ownership.c_str());
++        for (const auto &mem : lib.members) {
++            rpmlog(RPMLOG_NOTICE,
++                   _("  Member: %s (encoding=%s, payload=%s, size=%lld, digest=%s)\n"),
++                   mem.name.c_str(),
++                   mem.encoding.empty() ? "binary" : mem.encoding.c_str(),
++                   mem.payload.c_str(), mem.size,
++                   mem.digest.empty() ? "-" : mem.digest.c_str());
++        }
++    }
++}
++
++int rpmzdsVerifyHeader(rpmts ts, Header h) {
++    if (!h) return 0;
++    const std::string root = getDatasetRoot();
++    ZosDatasetPackage pkg;
++    std::string err;
++    rpmRC rc = zosDatasetInstalledPackageFromHeader(h, root, pkg, err);
++    if (rc == RPMRC_NOTFOUND) return 0;
++    if (rc != RPMRC_OK) {
++        rpmlog(RPMLOG_ERR, _("z/OS dataset verify: cannot read metadata: %s\n"),
++               err.c_str());
++        return 1;
++    }
++    if (!pkg.hasOwnership || pkg.ownership.libraries.empty()) return 0;
++
++    struct VerifyReqMeta {
++        bool dataset;
++        size_t li;
++        size_t mi;
++    };
++    std::vector<std::string> ops;
++    std::vector<VerifyReqMeta> metas;
++    for (size_t li = 0; li < pkg.ownership.libraries.size(); ++li) {
++        const auto &lib = pkg.ownership.libraries[li];
++        std::string did = "D" + std::to_string(li);
++        ops.push_back(makeVerifyDatasetOp(did, lib));
++        metas.push_back({true, li, 0});
++        for (size_t mi = 0; mi < lib.members.size(); ++mi) {
++            std::string mid = "M" + std::to_string(li) + "_" + std::to_string(mi);
++            ops.push_back(makeVerifyMemberOp(mid, lib, lib.members[mi]));
++            metas.push_back({false, li, mi});
++        }
++    }
++
++    const std::string helper = findHelperPath();
++    const std::string txnId = "verify-" +
++        std::to_string((unsigned long long)rpmtsGetTid(ts));
++    HelperResponse resp;
++    if (!invokeStandaloneHelper(helper, "verify", txnId, ops, resp)) {
++        return 1;
++    }
++    std::map<std::string, const HelperOpResult *> byId;
++    for (const auto &r : resp.results) byId[r.id] = &r;
++
++    std::map<std::pair<std::string,std::string>, std::set<std::string>> rpmOwners;
++    std::vector<ZosDatasetPackage> installed;
++    if (ts && zosDatasetLoadInstalled(ts, root, installed) == RPMRC_OK) {
++        for (const auto &ip : installed) {
++            for (const auto &il : ip.ownership.libraries) {
++                for (const auto &im : il.members) {
++                    rpmOwners[{il.dsn, im.name}].insert(ip.name);
++                }
++            }
++        }
++    }
++
++    int issues = 0;
++    std::map<std::string, bool> datasetMissing;
++    for (size_t li = 0; li < pkg.ownership.libraries.size(); ++li) {
++        const auto &lib = pkg.ownership.libraries[li];
++        std::string did = "D" + std::to_string(li);
++        auto it = byId.find(did);
++        if (it == byId.end() || !it->second) {
++            rpmlog(RPMLOG_ERR, _("corrupt   d %s: missing helper result\n"),
++                   lib.dsn.c_str());
++            ++issues;
++            continue;
++        }
++        const HelperOpResult &dr = *it->second;
++        if (dr.status == "error") {
++            ++issues;
++            if (dr.errorCode == "NOT_FOUND") {
++                datasetMissing[lib.dsn] = true;
++                rpmlog(RPMLOG_NOTICE, "missing   d %s\n", lib.dsn.c_str());
++            } else {
++                rpmlog(RPMLOG_NOTICE, "invalid   d %s: %s\n",
++                       lib.dsn.c_str(),
++                       dr.message.empty() ? dr.errorCode.c_str() : dr.message.c_str());
++            }
++            continue;
++        }
++        std::set<std::string> ownedNames;
++        for (const auto &m : lib.members) ownedNames.insert(m.name);
++        for (const auto &actual : dr.members) {
++            if (ownedNames.count(actual)) continue;
++            auto oit = rpmOwners.find({lib.dsn, actual});
++            if (oit != rpmOwners.end() && !oit->second.empty()) {
++                std::string owners;
++                for (const auto &n : oit->second) {
++                    if (!owners.empty()) owners += ",";
++                    owners += n;
++                }
++                rpmlog(RPMLOG_NOTICE, "shared    m %s(%s) (owned by %s)\n",
++                       lib.dsn.c_str(), actual.c_str(), owners.c_str());
++            } else {
++                rpmlog(RPMLOG_NOTICE, "foreign   m %s(%s)\n",
++                       lib.dsn.c_str(), actual.c_str());
++            }
++        }
++    }
++
++    for (size_t li = 0; li < pkg.ownership.libraries.size(); ++li) {
++        const auto &lib = pkg.ownership.libraries[li];
++        if (datasetMissing[lib.dsn]) continue;
++        for (size_t mi = 0; mi < lib.members.size(); ++mi) {
++            const auto &mem = lib.members[mi];
++            std::string mid = "M" + std::to_string(li) + "_" + std::to_string(mi);
++            auto it = byId.find(mid);
++            if (it == byId.end() || !it->second) {
++                rpmlog(RPMLOG_ERR, _("corrupt   m %s(%s): missing helper result\n"),
++                       lib.dsn.c_str(), mem.name.c_str());
++                ++issues;
++                continue;
++            }
++            const HelperOpResult &mr = *it->second;
++            if (mr.status == "error") {
++                ++issues;
++                if (mr.errorCode == "NOT_FOUND") {
++                    rpmlog(RPMLOG_NOTICE, "missing   m %s(%s)\n",
++                           lib.dsn.c_str(), mem.name.c_str());
++                } else {
++                    rpmlog(RPMLOG_NOTICE, "corrupt   m %s(%s): %s\n",
++                           lib.dsn.c_str(), mem.name.c_str(),
++                           mr.message.empty() ? mr.errorCode.c_str() : mr.message.c_str());
++                }
++            }
++        }
++    }
++    return issues ? 1 : 0;
 +}

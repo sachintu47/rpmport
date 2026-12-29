@@ -1,0 +1,19 @@
+diff --git a/include/rpm/rpmcli.h b/include/rpm/rpmcli.h
+index ca98dbd..c8948ae 100644
+--- a/include/rpm/rpmcli.h
++++ b/include/rpm/rpmcli.h
+@@ -117,12 +117,13 @@ enum rpmQueryFlags_e {
+     QUERY_FOR_STATE	= (1 << 24),	/*!< query:  from --state */
+ 	/* bits 25-26 unused */
+     QUERY_FOR_DUMPFILES	= (1 << 27),	/*!< query:  from --dump */
++    QUERY_FOR_ZDSN	= (1 << 28),	/*!< query:  from --dsn */
+ };
+ 
+ typedef rpmFlags rpmQueryFlags;
+ 
+ #define	_QUERY_FOR_BITS	\
+-   (QUERY_FOR_LIST|QUERY_FOR_STATE|QUERY_FOR_DUMPFILES)
++   (QUERY_FOR_LIST|QUERY_FOR_STATE|QUERY_FOR_DUMPFILES|QUERY_FOR_ZDSN)
+ 
+ /** \ingroup rpmcli
+  * Bit(s) from common command line options.

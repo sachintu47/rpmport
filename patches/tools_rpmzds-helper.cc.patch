@@ -1,9 +1,9 @@
 diff --git a/tools/rpmzds-helper.cc b/tools/rpmzds-helper.cc
 new file mode 100644
-index 0000000..7e7f2ee
+index 0000000..88540c1
 --- /dev/null
 +++ b/tools/rpmzds-helper.cc
-@@ -0,0 +1,1327 @@
+@@ -0,0 +1,1348 @@
 +#include "system.h"
 +
 +#include <algorithm>
@@ -1026,6 +1026,7 @@ index 0000000..7e7f2ee
 +    DIGEST_CTX ctx = expectedDigest.empty()
 +        ? nullptr : rpmDigestInit(PGPHASHALGO_SHA256, RPMDIGEST_NONE);
 +    long long total = 0;
++    std::string textData;
 +    char buf[65536];
 +    bool failed = false;
 +    int failErrno = 0;
@@ -1037,8 +1038,12 @@ index 0000000..7e7f2ee
 +            break;
 +        }
 +        if (n == 0) break;
-+        total += n;
-+        if (ctx) rpmDigestUpdate(ctx, buf, (size_t)n);
++        if (encoding == "text") {
++            textData.append(buf, (size_t)n);
++        } else {
++            total += n;
++            if (ctx) rpmDigestUpdate(ctx, buf, (size_t)n);
++        }
 +    }
 +    close_dataset(fd);
 +    if (failed) {
@@ -1046,6 +1051,22 @@ index 0000000..7e7f2ee
 +        return makeError(id, errnoCode(failErrno),
 +                         errnoMessage("cannot read member " + dsn + "(" +
 +                                      member + ")", failErrno));
++    }
++    if (encoding == "text") {
++        std::string norm;
++        size_t lineStart = 0;
++        for (size_t i = 0; i <= textData.size(); ++i) {
++            if (i == textData.size() || textData[i] == '\n') {
++                size_t lineEnd = i;
++                while (lineEnd > lineStart && textData[lineEnd - 1] == ' ')
++                    --lineEnd;
++                norm.append(textData, lineStart, lineEnd - lineStart);
++                if (i < textData.size()) norm.push_back('\n');
++                lineStart = i + 1;
++            }
++        }
++        total = (long long)norm.size();
++        if (ctx) rpmDigestUpdate(ctx, norm.data(), norm.size());
 +    }
 +    std::string actualDigest;
 +    if (ctx) {

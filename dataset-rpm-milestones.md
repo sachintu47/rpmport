@@ -308,7 +308,7 @@ transaction control.
 
 ---
 
-## M6 — Query, verify, and hardening (MVP complete)
+## M6 — Query, verify, and hardening (MVP complete) — COMPLETE
 
 **Goal:** Make dataset objects observable and verifiable through RPM tools.
 
@@ -328,9 +328,33 @@ transaction control.
   operator behavior.
 
 **Exit criteria**
-- MVP acceptance tests in the design document pass.
-- `rpm -V` detects dataset/member corruption and attribute mismatch.
-- RPM/SMP/E separation rules verified by tests and review.
+- [x] MVP acceptance tests in the design document pass.
+- [x] `rpm -V` detects dataset/member corruption and attribute mismatch.
+- [x] RPM/SMP/E separation rules verified by tests and review.
+
+**Status:** Complete (MVP complete).
+- Added `rpm -q --dsn` query mode (`QUERY_FOR_ZDSN`) printing resolved datasets,
+  role/scope/ownership, members, encoding, payload, size, digest; works for
+  installed packages and `rpm -q --dsn -p <rpmfile>`.
+- Added `rpm -V` dataset verification integration:
+  - `missing   d DSN` for missing dataset,
+  - `invalid   d DSN: reason` for attribute mismatch/query failure,
+  - `missing   m DSN(MEMBER)` for missing owned member,
+  - `corrupt   m DSN(MEMBER): reason` for size/digest mismatch,
+  - `shared    m DSN(MEMBER) (owned by ...)` for other RPM package members,
+  - `foreign   m DSN(MEMBER)` for unowned members.
+- Extended helper `verify.member` text-mode normalization (strip FB padding per
+  line) so text members verify against RPM payload size/SHA-256.
+- Hardening: helper maps error codes and retries busy/deallocation errno 61;
+  apply operations use isolated child processes; failed transaction rollback
+  tracks created members/datasets (from M5).
+- Added `tests/test-rpmzds-m6.sh` covering query, clean verify, foreign/shared
+  reporting, corrupt/missing member, missing dataset, attribute mismatch,
+  helper protocol errors (`UNSUPPORTED_OPERATION`, `ALREADY_EXISTS`,
+  `MEMBER_CONFLICT`, skipped missing remove, `INVALID_REQUEST`), and fake SMP/E
+  command shims proving no SMP/E command invocation.
+- Added `dataset-rpm-operator-guide.md` documenting configuration, lifecycle,
+  query/verify output, helper error handling, and SMP/E separation.
 
 ---
 

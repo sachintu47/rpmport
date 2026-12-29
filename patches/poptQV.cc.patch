@@ -1,0 +1,30 @@
+diff --git a/lib/poptQV.cc b/lib/poptQV.cc
+index a919c66..81ef9b8 100644
+--- a/lib/poptQV.cc
++++ b/lib/poptQV.cc
+@@ -28,6 +28,7 @@ struct rpmQVKArguments_s rpmQVKArgs;
+ #define POPT_WHATOBSOLETES	-1015
+ #define POPT_WHATCONFLICTS	-1016
+ #define POPT_QUERYBYPATH	-1017
++#define POPT_DSN		-1018
+ 
+ /* ========== Query/Verify/Signature source args */
+ static void rpmQVSourceArgCallback( poptContext con,
+@@ -139,6 +140,8 @@ static void queryArgCallback(poptContext con,
+     case POPT_DUMP: qva->qva_flags |= QUERY_FOR_DUMPFILES | QUERY_FOR_LIST;
+ 	break;
+ 
++    case POPT_DSN: qva->qva_flags |= QUERY_FOR_ZDSN; break;
++
+     case POPT_QUERYFORMAT:
+ 	rstrcat(&qva->qva_queryFormat, arg);
+ 	break;
+@@ -218,6 +221,8 @@ struct poptOption rpmQueryPoptTable[] = {
+ 	(void *)queryArgCallback, 0, NULL, NULL },
+  { "dump", '\0', 0, 0, POPT_DUMP,
+ 	N_("dump basic file information"), NULL },
++ { "dsn", '\0', 0, 0, POPT_DSN,
++	N_("list z/OS datasets and members owned by package"), NULL },
+  { NULL, 'i', POPT_ARGFLAG_DOC_HIDDEN, 0, 'i',
+ 	NULL, NULL },
+  { "list", 'l', 0, 0, 'l',

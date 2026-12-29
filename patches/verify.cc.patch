@@ -1,0 +1,21 @@
+diff --git a/lib/verify.cc b/lib/verify.cc
+index c8ff0b6..180dcec 100644
+--- a/lib/verify.cc
++++ b/lib/verify.cc
+@@ -3,6 +3,7 @@
+  * Verify installed payload files from package metadata.
+  */
+ 
++#include "rpmzds.hh"
+ #include "system.h"
+ 
+ #include <vector>
+@@ -459,6 +460,8 @@ int showVerifyPackage(QVA_t qva, rpmts ts, Header h)
+ 	if ((rc = verifyHeader(ts, h, qva->qva_ofvattr,
+ 				qva->qva_incattr, qva->qva_excattr)) != 0)
+ 	    ec = rc;
++	if ((rc = rpmzdsVerifyHeader(ts, h)) != 0)
++	    ec = rc;
+     }
+     if (qva->qva_flags & VERIFY_SCRIPT) {
+ 	if ((rc = rpmVerifyScript(ts, h)) != 0)
