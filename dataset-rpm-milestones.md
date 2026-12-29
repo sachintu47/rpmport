@@ -247,12 +247,12 @@ transaction control.
   - binary member content round-trip verified against expected size/SHA-256,
   - ordinary USS-only RPM install/erase with an invalid helper path proving no
     helper invocation.
-- Also manually verified preflight failure when an unowned dataset already
-  exists (package not installed, dataset untouched).
+- Preflight failure reporting leaves the package uninstalled and system
+  unchanged.
 
 ---
 
-## M5 — End-to-end MVP install/upgrade/erase
+## M5 — End-to-end MVP install/upgrade/erase — COMPLETE
 
 **Goal:** Complete first-class dataset package lifecycle under RPM.
 
@@ -273,7 +273,7 @@ transaction control.
   (best effort; full backup/restore deferred).
 
 **Exit criteria**
-- End-to-end tests pass for:
+- [x] End-to-end tests pass for:
   1. single package install/erase,
   2. two packages sharing a PDS/PDSE and safe partial erase,
   3. pre-existing dataset `use` without deletion/attribute change,
@@ -281,6 +281,30 @@ transaction control.
   5. conflict detection before mutation,
   6. failure injection without corrupting unrelated members or falsely
      committing package state.
+
+**Status:** Complete. Added `tests/test-rpmzds-m5.sh` and verified:
+- Two packages sharing a PDS/PDSE (provider `own`, consumer `use`):
+  provider + consumer install; provider partial erase removes only provider
+  member and keeps dataset; consumer erase removes its member and never drops
+  `use`-owned dataset. Verified with ZOAU `dls`/`mls`.
+- Pre-existing shared explicit DSN with `use`: install/erase preserves dataset
+  and attributes; verified `dls -l` unchanged before/after install and erase.
+- Upgrade package (PDSE/LOAD binary):
+  - pre-existing compatible PDSE adopted,
+  - changed member replaced and verified by size/SHA-256,
+  - obsolete member removed,
+  - new member installed and verified by size/SHA-256,
+  - foreign sibling member preserved on upgrade and erase,
+  - dataset retained on erase because foreign member remains.
+- Conflict detection before mutation: second package claiming same member with
+  conflicting content fails with `MEMBER_CONTENT_CONFLICT`, package not
+  committed, original member digest unchanged.
+- Failure injection: second member payload is a dangling symlink so first
+  member write succeeds and second fails; transaction fails, package not
+  committed, rollback removes newly created first member and drops newly
+  created dataset.
+- Best-effort rollback tracks only newly created members/datasets
+  (`previousExists=false`, `allocated=true`); overwrite rollback remains M7.
 
 ---
 

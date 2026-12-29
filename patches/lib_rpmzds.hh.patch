@@ -1,6 +1,6 @@
 diff --git a/lib/rpmzds.hh b/lib/rpmzds.hh
 new file mode 100644
-index 0000000..a77f03d
+index 0000000..21a117e
 --- /dev/null
 +++ b/lib/rpmzds.hh
 @@ -0,0 +1,28 @@
@@ -29,6 +29,6 @@ index 0000000..a77f03d
 +rpmRC rpmzdsTxnWriteOwnership(rpmts ts, rpmte te, Header h);
 +
 +RPM_GNUC_INTERNAL
-+void rpmzdsTxnEnd(rpmts ts);
++void rpmzdsTxnEnd(rpmts ts, bool success);
 +
 +#endif /* _RPM_ZDS_HH */

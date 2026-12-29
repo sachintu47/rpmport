@@ -1,11 +1,12 @@
 diff --git a/lib/rpmzds.cc b/lib/rpmzds.cc
 new file mode 100644
-index 0000000..84a25ed
+index 0000000..c4a3ed9
 --- /dev/null
 +++ b/lib/rpmzds.cc
-@@ -0,0 +1,576 @@
+@@ -0,0 +1,651 @@
 +#include "system.h"
 +
++#include <algorithm>
 +#include <cerrno>
 +#include <cstdio>
 +#include <cstdlib>
@@ -43,8 +44,12 @@ index 0000000..84a25ed
 +struct ZdsTxnOp {
 +    ZosDatasetPlanOpKind kind;
 +    std::string package;
++    std::string dsn;
++    std::string member;
 +    std::string helperOp;
 +    bool applied = false;
++    bool rollbackCreatedMember = false;
++    bool rollbackCreatedDataset = false;
 +};
 +
 +struct ZdsTxnContext {
@@ -60,6 +65,10 @@ index 0000000..84a25ed
 +    std::string status;
 +    std::string errorCode;
 +    std::string message;
++    bool hasAllocated = false;
++    bool allocated = false;
++    bool hasPreviousExists = false;
++    bool previousExists = false;
 +};
 +
 +struct HelperResponse {
@@ -325,6 +334,22 @@ index 0000000..84a25ed
 +            resp.parseError = err;
 +            return resp;
 +        }
++        if (const JValue *data = field(rv, "data")) {
++            if (data->type == JValue::OBJ) {
++                if (const JValue *v = field(*data, "allocated")) {
++                    if (v->type == JValue::BOOL) {
++                        r.hasAllocated = true;
++                        r.allocated = v->b;
++                    }
++                }
++                if (const JValue *v = field(*data, "previousExists")) {
++                    if (v->type == JValue::BOOL) {
++                        r.hasPreviousExists = true;
++                        r.previousExists = v->b;
++                    }
++                }
++            }
++        }
 +        resp.results.push_back(std::move(r));
 +    }
 +    resp.parsed = true;
@@ -368,7 +393,8 @@ index 0000000..84a25ed
 +}
 +
 +rpmRC invokeHelper(rpmts ts, ZdsTxnContext *ctx, const char *action,
-+                   const std::vector<std::string> &ops, const char *phase) {
++                   const std::vector<std::string> &ops, const char *phase,
++                   HelperResponse *respOut = nullptr) {
 +    if (!ctx || ops.empty()) return RPMRC_OK;
 +    std::string request = makeHelperRequest(action, ctx->txnId, ops);
 +    std::string raw, err;
@@ -383,6 +409,7 @@ index 0000000..84a25ed
 +        logHelperResponse(phase, resp);
 +    else
 +        rpmlog(RPMLOG_DEBUG, _("z/OS dataset %s completed successfully\n"), phase);
++    if (respOut) *respOut = resp;
 +    return ok ? RPMRC_OK : RPMRC_FAIL;
 +}
 +
@@ -402,9 +429,25 @@ index 0000000..84a25ed
 +        indexes.push_back(i);
 +    }
 +    if (ops.empty()) return RPMRC_OK;
-+    rpmRC rc = invokeHelper(ts, ctx, "apply", ops, phase);
-+    if (rc == RPMRC_OK) {
-+        for (size_t ix : indexes) ctx->ops[ix].applied = true;
++    HelperResponse resp;
++    rpmRC rc = invokeHelper(ts, ctx, "apply", ops, phase, &resp);
++    if (resp.parsed) {
++        size_t count = std::min(indexes.size(), resp.results.size());
++        for (size_t j = 0; j < count; ++j) {
++            const HelperOpResult &r = resp.results[j];
++            if (r.status != "ok") continue;
++            ZdsTxnOp &ctxOp = ctx->ops[indexes[j]];
++            ctxOp.applied = true;
++            if (ctxOp.kind == ZosDatasetPlanOpKind::DatasetCreate &&
++                r.hasAllocated && r.allocated) {
++                ctxOp.rollbackCreatedDataset = true;
++            }
++            if ((ctxOp.kind == ZosDatasetPlanOpKind::MemberInstall ||
++                 ctxOp.kind == ZosDatasetPlanOpKind::MemberReplace) &&
++                r.hasPreviousExists && !r.previousExists) {
++                ctxOp.rollbackCreatedMember = true;
++            }
++        }
 +    }
 +    return rc;
 +}
@@ -430,7 +473,7 @@ index 0000000..84a25ed
 +rpmRC rpmzdsTxnPreflight(rpmts ts) {
 +    if (!ts) return RPMRC_FAIL;
 +    if (ts->zdsTxn) {
-+        rpmzdsTxnEnd(ts);
++        rpmzdsTxnEnd(ts, true);
 +    }
 +
 +    const std::string root = getDatasetRoot();
@@ -521,6 +564,8 @@ index 0000000..84a25ed
 +        ZdsTxnOp ctxOp;
 +        ctxOp.kind = op.kind;
 +        ctxOp.package = op.package;
++        ctxOp.dsn = op.dsn;
++        ctxOp.member = op.member;
 +        ctxOp.helperOp = std::move(helperOp);
 +        ctx->ops.push_back(std::move(ctxOp));
 +    }
@@ -574,9 +619,39 @@ index 0000000..84a25ed
 +    return RPMRC_OK;
 +}
 +
-+void rpmzdsTxnEnd(rpmts ts) {
++void rpmzdsTxnEnd(rpmts ts, bool success) {
 +    if (!ts || !ts->zdsTxn) return;
 +    ZdsTxnContext *ctx = static_cast<ZdsTxnContext *>(ts->zdsTxn);
++    if (!success) {
++        std::vector<std::string> rollbackOps;
++        int rbIndex = 0;
++        for (auto it = ctx->ops.rbegin(); it != ctx->ops.rend(); ++it) {
++            if (!it->applied) continue;
++            if (it->rollbackCreatedMember && !it->dsn.empty() && !it->member.empty()) {
++                std::ostringstream o;
++                o << "{\"id\":\"rb" << rbIndex++
++                  << "\",\"op\":\"member.remove\",\"dsn\":\""
++                  << jsonEscape(it->dsn) << "\",\"member\":\""
++                  << jsonEscape(it->member)
++                  << "\",\"missing\":\"ignore\"}";
++                rollbackOps.push_back(o.str());
++            }
++            if (it->rollbackCreatedDataset && !it->dsn.empty()) {
++                std::ostringstream o;
++                o << "{\"id\":\"rb" << rbIndex++
++                  << "\",\"op\":\"dataset.drop\",\"dsn\":\""
++                  << jsonEscape(it->dsn)
++                  << "\",\"precondition\":\"expectEmptyOrSkip\"}";
++                rollbackOps.push_back(o.str());
++            }
++        }
++        if (!rollbackOps.empty()) {
++            rpmlog(RPMLOG_NOTICE,
++                   _("z/OS dataset transaction failed; rolling back %zu newly created object operation(s)\n"),
++                   rollbackOps.size());
++            (void)invokeHelper(ts, ctx, "apply", rollbackOps, "rollback");
++        }
++    }
 +    delete ctx;
 +    ts->zdsTxn = nullptr;
 +}

@@ -1,5 +1,5 @@
 diff --git a/lib/rpmts.cc b/lib/rpmts.cc
-index 57d4936..7d57c25 100644
+index 57d4936..c6001bf 100644
 --- a/lib/rpmts.cc
 +++ b/lib/rpmts.cc
 @@ -29,6 +29,7 @@
@@ -14,7 +14,7 @@ index 57d4936..7d57c25 100644
  
      ts->plugins = rpmpluginsFree(ts->plugins);
  
-+    rpmzdsTxnEnd(ts);
++    rpmzdsTxnEnd(ts, false);
      rpmtriggersFree(ts->trigs2run);
      rpmlogReset((uint64_t) ts);
  

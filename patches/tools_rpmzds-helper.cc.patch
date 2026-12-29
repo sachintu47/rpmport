@@ -1,9 +1,9 @@
 diff --git a/tools/rpmzds-helper.cc b/tools/rpmzds-helper.cc
 new file mode 100644
-index 0000000..473d4fa
+index 0000000..7e7f2ee
 --- /dev/null
 +++ b/tools/rpmzds-helper.cc
-@@ -0,0 +1,1326 @@
+@@ -0,0 +1,1327 @@
 +#include "system.h"
 +
 +#include <algorithm>
@@ -923,7 +923,8 @@ index 0000000..473d4fa
 +                         errnoMessage("cannot write member " + dsn + "(" +
 +                                      member + ")", failErrno));
 +    }
-+    return makeOk(id, "{\"exists\":true,\"written\":true,\"encoding\":" +
++    return makeOk(id, "{\"exists\":true,\"written\":true,\"previousExists\":" +
++                     boolJson(exists) + ",\"encoding\":" +
 +                     jsonString(encoding) + "}");
 +}
 +
