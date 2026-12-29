@@ -1,0 +1,23 @@
+diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
+index 18cf66d..9ef0236 100644
+--- a/tools/CMakeLists.txt
++++ b/tools/CMakeLists.txt
+@@ -39,6 +39,9 @@ if (READLINE_FOUND)
+ 	target_link_libraries(rpmlua PRIVATE PkgConfig::READLINE)
+ endif()
+ 
++add_executable(rpmzds-helper rpmzds-helper.cc)
++target_include_directories(rpmzds-helper PRIVATE ${CMAKE_SOURCE_DIR}/lib)
++
+ add_executable(rpm2archive rpm2archive.cc)
+ target_link_libraries(rpm2archive PRIVATE PkgConfig::LIBARCHIVE)
+ install(TARGETS rpm2archive)
+@@ -64,7 +67,7 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/rpm2cpio TYPE BIN)
+ 
+ install(TARGETS
+ 	rpm rpmdb rpmkeys rpmsign rpmbuild rpmspec
+-	rpmlua rpmgraph rpmuncompress
++	rpmlua rpmgraph rpmuncompress rpmzds-helper
+ )
+ install(TARGETS rpmdeps rpmdump DESTINATION ${RPM_CONFIGDIR})
+ 

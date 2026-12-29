@@ -182,14 +182,15 @@ RPM-owned-header/rpmdb discovery:
   upgrade obsolete-member removal, and conservative dataset-drop eligibility.
 - No zoslib/dataset I/O, no CSI access, and no SMP/E command execution in the
   planner.
-- Unit test target `rpmzdataset-test` (77 checks) passes, covering
+- Unit test target `rpmzdataset-test` passes, covering
   install/upgrade/erase, shared PDS/PDSE, pre-existing `use`, co-ownership,
-  conflicts, foreign-member preservation, allocation mismatch, header parsing,
-  and temp-rpmdb installed discovery.
+  conflicts, foreign-member sibling preservation, file-parity adoption of
+  existing compatible datasets / overwrite of same-name members, allocation
+  mismatch, header parsing, and temp-rpmdb installed discovery.
 
 ---
 
-## M4 — Dataset helper and RPM transaction integration
+## M4 — Dataset helper and RPM transaction integration — COMPLETE
 
 **Goal:** A helper backed by zoslib executes planned operations under RPM
 transaction control.
@@ -207,9 +208,47 @@ transaction control.
 - Failure reporting with completed/remaining operations.
 
 **Exit criteria**
-- RPM can execute a manually staged dataset operation plan end-to-end.
-- Helper contains no ownership policy and RPM core contains no SMP/E logic.
-- Normal USS-only package transactions still pass regression tests.
+- [x] RPM can execute a manually staged dataset operation plan end-to-end.
+- [x] Helper contains no ownership policy and RPM core contains no SMP/E logic.
+- [x] Normal USS-only package transactions still pass regression tests.
+
+**Status:** Complete.
+- Added helper executable `rpm/tools/rpmzds-helper.cc` (`rpmzds-helper`) using
+  `rpmzjson.hh`, generic zoslib dataset APIs (`zos-ds.h`), and no RPM/SMP/E
+  ownership policy.
+  - Protocol v1 JSON on stdin/stdout; actions `plan`, `apply`, `verify`.
+  - Operations: `dataset.query`, `dataset.allocate`, `member.query`,
+    `member.write`, `member.remove`, `dataset.drop`, `verify.dataset`,
+    `verify.member`.
+  - Preconditions/error codes, binary/text encoding, digest/size verification,
+    plan-mode state overlay, busy retries, and per-operation apply isolation.
+- Added built-in RPM transaction integration module `rpm/lib/rpmzds.{hh,cc}`:
+  - Preflight planning from installed rpmdb ownership + added/removed RPM
+    elements, invoking helper `action=plan` before any mutation.
+  - Applies `dataset.create` operations before package payload extraction.
+  - Applies `member.install`/`member.replace` after package payload unpack and
+    before `dbAdd`; writes resolved `RPMTAG_ZOS_DATASET_OWNERSHIP` to the
+    package header before rpmdb commit.
+  - Applies `member.remove`/`dataset.drop` before erase file removal.
+  - File-parity semantics: existing compatible unowned datasets are adopted
+    without reallocation, existing unowned same-name members are overwritten
+    via `createOrReplace`, and non-empty datasets are preserved on erase via
+    `expectEmptyOrSkip`.
+  - Reports completed/failed/not-run helper operations on failure.
+  - Ordinary USS-only transactions skip helper invocation entirely.
+- Added `tests/test-rpmzds-m4.sh` covering:
+  - helper manually staged plan/apply/verify/remove/drop with ZOAU `dls`/`mls`
+    verification,
+  - real RPM install into a temporary rpmdb adopting pre-existing unowned
+    compatible PDS/PDSE containers, overwriting an existing unowned member,
+    preserving a foreign sibling member, retrieving the ownership tag, and
+    erasing (dropping the empty dataset; retaining the dataset with foreign
+    member),
+  - binary member content round-trip verified against expected size/SHA-256,
+  - ordinary USS-only RPM install/erase with an invalid helper path proving no
+    helper invocation.
+- Also manually verified preflight failure when an unowned dataset already
+  exists (package not installed, dataset untouched).
 
 ---
 

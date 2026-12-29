@@ -1,0 +1,1332 @@
+diff --git a/tools/rpmzds-helper.cc b/tools/rpmzds-helper.cc
+new file mode 100644
+index 0000000..473d4fa
+--- /dev/null
++++ b/tools/rpmzds-helper.cc
+@@ -0,0 +1,1326 @@
++#include "system.h"
++
++#include <algorithm>
++#include <cctype>
++#include <cerrno>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <set>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include <fcntl.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <rpm/rpmcrypto.h>
++#include <rpm/rpmpgp.h>
++
++#include "zos-base.h"
++#include "zos-ds.h"
++#include "rpmzjson.hh"
++
++using namespace rpmzjson;
++
++namespace {
++
++struct OpResult {
++    std::string id;
++    std::string status = "ok";      /* ok | error | skipped */
++    std::string errorCode;
++    std::string message;
++    std::string dataJson = "{}";
++
++    bool isError() const { return status == "error"; }
++    bool isSkipped() const { return status == "skipped"; }
++};
++
++std::string resultJson(const OpResult &r);
++
++OpResult makeOk(const std::string &id, const std::string &dataJson = "{}") {
++    OpResult r;
++    r.id = id;
++    r.dataJson = dataJson;
++    return r;
++}
++
++OpResult makeSkipped(const std::string &id, const std::string &code,
++                     const std::string &msg,
++                     const std::string &dataJson = "{}") {
++    OpResult r;
++    r.id = id;
++    r.status = "skipped";
++    r.errorCode = code;
++    r.message = msg;
++    r.dataJson = dataJson;
++    return r;
++}
++
++OpResult makeError(const std::string &id, const std::string &code,
++                   const std::string &msg,
++                   const std::string &dataJson = "{}") {
++    OpResult r;
++    r.id = id;
++    r.status = "error";
++    r.errorCode = code;
++    r.message = msg;
++    r.dataJson = dataJson;
++    return r;
++}
++
++std::string boolJson(bool b) { return b ? "true" : "false"; }
++
++std::string jsonString(const std::string &s) {
++    return "\"" + jsonEscape(s) + "\"";
++}
++
++bool validChars(const std::string &s, bool allowHyphen, size_t maxlen) {
++    if (s.empty() || s.size() > maxlen) return false;
++    for (size_t i = 0; i < s.size(); ++i) {
++        unsigned char c = (unsigned char)s[i];
++        if (i == 0) {
++            if (!((c >= 'A' && c <= 'Z') || c == '@' || c == '#' || c == '$'))
++                return false;
++        } else if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
++                     c == '@' || c == '#' || c == '$' ||
++                     (allowHyphen && c == '-'))) {
++            return false;
++        }
++    }
++    return true;
++}
++
++bool validQualifier(const std::string &s) { return validChars(s, true, 8); }
++
++bool validDsn(const std::string &s) {
++    if (s.empty() || s.size() > 44) return false;
++    size_t start = 0;
++    int quals = 0;
++    while (start <= s.size()) {
++        size_t dot = s.find('.', start);
++        std::string q = s.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
++        if (!validQualifier(q)) return false;
++        ++quals;
++        if (dot == std::string::npos) break;
++        if (quals >= 22) return false;
++        start = dot + 1;
++        if (start == s.size()) return false;
++    }
++    return true;
++}
++
++bool validMember(const std::string &s) {
++    if (s.empty() || s.size() > 8) return false;
++    for (unsigned char c : s)
++        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
++              c == '@' || c == '#' || c == '$'))
++            return false;
++    return true;
++}
++
++std::string datasetPath(const std::string &dsn) {
++    return "//'" + dsn + "'";
++}
++
++std::string memberPath(const std::string &dsn, const std::string &member) {
++    return "//'" + dsn + "(" + member + ")'";
++}
++
++std::string errnoCode(int e) {
++    if (e == 67) return "NOT_FOUND";
++    switch (e) {
++        case EACCES:
++        case EPERM:
++            return "ACCESS_DENIED";
++        case EBUSY:
++        case EAGAIN:
++            return "BUSY";
++        case ENOSPC:
++#ifdef EDQUOT
++        case EDQUOT:
++#endif
++            return "NO_SPACE";
++        case ENOENT:
++        case ESRCH:
++            return "NOT_FOUND";
++        case EEXIST:
++            return "ALREADY_EXISTS";
++        case EINVAL:
++            return "INVALID_REQUEST";
++        case ENOTSUP:
++#ifdef EOPNOTSUPP
++#if EOPNOTSUPP != ENOTSUP
++        case EOPNOTSUPP:
++#endif
++#endif
++            return "UNSUPPORTED_OPERATION";
++        case EIO:
++            return "IO_ERROR";
++        default:
++            return "INTERNAL_ERROR";
++    }
++}
++
++std::string errnoMessage(const std::string &prefix, int e) {
++    std::string s = prefix;
++    if (!s.empty()) s += ": ";
++    s += strerror(e);
++    if (e == 67) s += " (dataset/member not found)";
++    return s;
++}
++
++const char *recfmName(dsio_recfm_t r) {
++    switch (r) {
++        case DSIO_RECFM_F: return "F";
++        case DSIO_RECFM_V: return "V";
++        case DSIO_RECFM_U: return "U";
++        case DSIO_RECFM_FB: return "FB";
++        case DSIO_RECFM_VB: return "VB";
++        case DSIO_RECFM_FBA: return "FBA";
++        case DSIO_RECFM_VBA: return "VBA";
++        case DSIO_RECFM_FA: return "FA";
++        case DSIO_RECFM_VA: return "VA";
++        default: return "UNKNOWN";
++    }
++}
++
++bool parseRecfm(const std::string &s, dsio_recfm_t &out) {
++    if (s == "F") out = DSIO_RECFM_F;
++    else if (s == "FB") out = DSIO_RECFM_FB;
++    else if (s == "V") out = DSIO_RECFM_V;
++    else if (s == "VB") out = DSIO_RECFM_VB;
++    else if (s == "U") out = DSIO_RECFM_U;
++    else if (s == "FA") out = DSIO_RECFM_FA;
++    else if (s == "FBA") out = DSIO_RECFM_FBA;
++    else if (s == "VA") out = DSIO_RECFM_VA;
++    else if (s == "VBA") out = DSIO_RECFM_VBA;
++    else return false;
++    return true;
++}
++
++struct PlanOverlay {
++    std::set<std::string> datasetsAllocated;
++    std::set<std::string> datasetsDropped;
++    std::set<std::pair<std::string,std::string>> membersAdded;
++    std::set<std::pair<std::string,std::string>> membersRemoved;
++};
++
++struct AllocRequest {
++    bool hasDsorg = false, hasDsntype = false, hasRecfm = false;
++    bool hasLrecl = false, hasBlksize = false, hasPrimary = false;
++    bool hasSecondary = false, hasUnit = false, hasDirBlocks = false;
++    bool hasVolser = false, hasDataclass = false, hasStorageclass = false;
++    bool hasManagementclass = false;
++    std::string dsorg = "PO";
++    std::string dsntype = "PDSE";
++    std::string recfm = "FB";
++    std::string unit = "TRK";
++    int lrecl = 80;
++    int blksize = 32720;
++    int primary = 100;
++    int secondary = 10;
++    int directoryBlocks = 0;
++    std::string volser;
++    std::string dataclass;
++    std::string storageclass;
++    std::string managementclass;
++};
++
++bool parseAllocRequest(const JValue &op, AllocRequest &a, std::string &err) {
++    const char *sfields[] = {"dsorg", "dsntype", "recfm", "unit",
++                             "volser", "dataclass", "storageclass",
++                             "managementclass", nullptr};
++    for (auto p = sfields; *p; ++p) {
++        const JValue *v = field(op, *p);
++        if (!v) continue;
++        if (v->type != JValue::STR) {
++            err = std::string(*p) + " must be a string";
++            return false;
++        }
++        std::string key = *p;
++        if (key == "dsorg") { a.dsorg = v->str; a.hasDsorg = true; }
++        else if (key == "dsntype") { a.dsntype = v->str; a.hasDsntype = true; }
++        else if (key == "recfm") { a.recfm = v->str; a.hasRecfm = true; }
++        else if (key == "unit") { a.unit = v->str; a.hasUnit = true; }
++        else if (key == "volser") { a.volser = v->str; a.hasVolser = true; }
++        else if (key == "dataclass") { a.dataclass = v->str; a.hasDataclass = true; }
++        else if (key == "storageclass") { a.storageclass = v->str; a.hasStorageclass = true; }
++        else if (key == "managementclass") { a.managementclass = v->str; a.hasManagementclass = true; }
++    }
++    const char *ifields[] = {"lrecl", "blksize", "primary", "secondary",
++                             "directoryBlocks", nullptr};
++    for (auto p = ifields; *p; ++p) {
++        const JValue *v = field(op, *p);
++        if (!v) continue;
++        if (v->type != JValue::NUM || v->num != (double)(long long)v->num) {
++            err = std::string(*p) + " must be an integer";
++            return false;
++        }
++        int val = (int)v->num;
++        std::string key = *p;
++        if (key == "lrecl") { a.lrecl = val; a.hasLrecl = true; }
++        else if (key == "blksize") { a.blksize = val; a.hasBlksize = true; }
++        else if (key == "primary") { a.primary = val; a.hasPrimary = true; }
++        else if (key == "secondary") { a.secondary = val; a.hasSecondary = true; }
++        else if (key == "directoryBlocks") { a.directoryBlocks = val; a.hasDirBlocks = true; }
++    }
++    return true;
++}
++
++bool allocOptsFromRequest(const AllocRequest &a, dsio_alloc_opts_t &opts,
++                          std::string &err) {
++    memset(&opts, 0, sizeof(opts));
++    dsio_recfm_t recfm = DSIO_RECFM_FB;
++    if (!parseRecfm(a.recfm, recfm)) {
++        err = "invalid recfm '" + a.recfm + "'";
++        return false;
++    }
++    if (a.hasDsorg && a.dsorg != "PS" && a.dsorg != "PO") {
++        err = "invalid dsorg '" + a.dsorg + "'";
++        return false;
++    }
++    if (a.hasDsntype && a.dsntype != "PDS" && a.dsntype != "PDSE") {
++        err = "invalid dsntype '" + a.dsntype + "'";
++        return false;
++    }
++    if (a.unit != "TRK" && a.unit != "CYL") {
++        err = "unsupported space unit '" + a.unit + "'";
++        return false;
++    }
++    if (a.lrecl < 0 || a.blksize < 0 || a.primary < 0 || a.secondary < 0 ||
++        a.directoryBlocks < 0) {
++        err = "allocation numeric value is negative";
++        return false;
++    }
++    if (a.dsorg == "PS" || a.dsntype == "PDS")
++        opts.type = (a.dsorg == "PS") ? DSIO_ALLOC_SEQ : DSIO_ALLOC_PDS;
++    else
++        opts.type = DSIO_ALLOC_PDSE;
++    opts.recfm = (int)recfm;
++    opts.lrecl = a.lrecl;
++    opts.blksize = a.blksize;
++    opts.primary = a.primary;
++    opts.secondary = a.secondary;
++    opts.unit = (a.unit == "CYL") ? DSIO_SPACE_CYL : DSIO_SPACE_TRK;
++    opts.directoryBlocks = a.directoryBlocks;
++    opts.volser = a.hasVolser ? a.volser.c_str() : nullptr;
++    opts.dataclass = a.hasDataclass ? a.dataclass.c_str() : nullptr;
++    opts.storageclass = a.hasStorageclass ? a.storageclass.c_str() : nullptr;
++    opts.managementclass = a.hasManagementclass ? a.managementclass.c_str() : nullptr;
++    return true;
++}
++
++bool queryDataset(const std::string &dsn, dsio_dataset_info_t &info,
++                  int &queryErrno) {
++    memset(&info, 0, sizeof(info));
++    queryErrno = 0;
++    std::string path = datasetPath(dsn);
++    for (int attempt = 0; attempt < 10; ++attempt) {
++        memset(&info, 0, sizeof(info));
++        errno = 0;
++        int rc = dsio_query_dataset(path.c_str(), &info);
++        if (rc == 0 && info.exists) return true;
++        queryErrno = errno;
++        if (queryErrno == 61) { usleep(50000); continue; }
++        info.exists = 0;
++        return false;
++    }
++    info.exists = 0;
++    return false;
++}
++
++bool memberExists(const std::string &dsn, const std::string &member,
++                  int &savedErrno) {
++    savedErrno = 0;
++    std::string pds = datasetPath(dsn);
++    for (int attempt = 0; attempt < 10; ++attempt) {
++        errno = 0;
++        int rc = dsio_member_exists(pds.c_str(), member.c_str());
++        if (rc == 0) return true;
++        savedErrno = errno;
++        if (savedErrno == 61) { usleep(50000); continue; }
++        return false;
++    }
++    return false;
++}
++
++int listMembers(const std::string &dsn, std::vector<std::string> &members,
++                int &savedErrno) {
++    savedErrno = 0;
++    std::string path = datasetPath(dsn);
++    for (int attempt = 0; attempt < 10; ++attempt) {
++        char **names = nullptr;
++        size_t count = 0;
++        errno = 0;
++        int rc = dsio_list_members(path.c_str(), &names, &count);
++        if (rc == 0) {
++            for (size_t i = 0; i < count; ++i)
++                if (names[i]) members.push_back(names[i]);
++            dsio_free_member_list(names, count);
++            std::sort(members.begin(), members.end());
++            return 0;
++        }
++        savedErrno = errno;
++        if (savedErrno == 61) {
++            usleep(50000);
++            continue;
++        }
++        return -1;
++    }
++    return -1;
++}
++
++bool queryDatasetRefined(const std::string &dsn, dsio_dataset_info_t &info,
++                         std::vector<std::string> &members,
++                         bool &membersKnown, int &qerr) {
++    members.clear();
++    membersKnown = true;
++    if (!queryDataset(dsn, info, qerr)) return false;
++    if (info.is_pds || info.is_pdse) {
++        if (listMembers(dsn, members, qerr) != 0) {
++            membersKnown = false;
++        } else if (!members.empty()) {
++            std::string mpath = memberPath(dsn, members[0]);
++            for (int attempt = 0; attempt < 10; ++attempt) {
++                dsio_dataset_info_t minfo;
++                memset(&minfo, 0, sizeof(minfo));
++                errno = 0;
++                int rc = dsio_query_dataset(mpath.c_str(), &minfo);
++                if (rc == 0 && minfo.exists) {
++                    info = minfo;
++                    info.exists = 1;
++                    break;
++                }
++                if (errno == 61) { usleep(50000); continue; }
++                break;
++            }
++        }
++    }
++    return true;
++}
++
++bool allocationCompatible(const std::string &dsn, const AllocRequest &req,
++                          const dsio_dataset_info_t &info,
++                          const std::vector<std::string> &members,
++                          std::string &mismatch) {
++    std::string dsorg = info.is_sequential ? "PS" : "PO";
++    std::string dsntype = info.is_pdse ? "PDSE" : (info.is_pds ? "PDS" : "");
++    std::string recfm = recfmName(info.recfm);
++    if (req.hasDsorg && req.dsorg != dsorg) {
++        mismatch = "dsorg mismatch: expected '" + req.dsorg +
++                   "', found '" + dsorg + "'";
++        return false;
++    }
++    if (req.hasDsntype && (info.is_pds || info.is_pdse) &&
++        req.dsntype != dsntype) {
++        mismatch = "dsntype mismatch: expected '" + req.dsntype +
++                   "', found '" + dsntype + "'";
++        return false;
++    }
++    if (!members.empty()) {
++        if (req.hasRecfm && req.recfm != recfm) {
++            mismatch = "recfm mismatch: expected '" + req.recfm +
++                       "', found '" + recfm + "'";
++            return false;
++        }
++        if (req.hasLrecl && !(recfm == "U" && req.lrecl == 0) &&
++            (size_t)req.lrecl != info.lrecl) {
++            mismatch = "lrecl mismatch: expected " + std::to_string(req.lrecl) +
++                       ", found " + std::to_string(info.lrecl);
++            return false;
++        }
++        if (req.hasBlksize && (size_t)req.blksize != info.blksize) {
++            mismatch = "blksize mismatch: expected " + std::to_string(req.blksize) +
++                       ", found " + std::to_string(info.blksize);
++            return false;
++        }
++    }
++    return true;
++}
++
++int allocateDatasetRetry(const std::string &dsn, const dsio_alloc_opts_t &opts,
++                         int &savedErrno) {
++    savedErrno = 0;
++    std::string path = datasetPath(dsn);
++    for (int attempt = 0; attempt < 10; ++attempt) {
++        errno = 0;
++        int rc = dsio_allocate_dataset(path.c_str(), &opts);
++        if (rc == 0) return 0;
++        savedErrno = errno;
++        if (savedErrno == 61) { usleep(50000); continue; }
++        return -1;
++    }
++    return -1;
++}
++
++int deleteMemberRetry(const std::string &dsn, const std::string &member,
++                      int &savedErrno) {
++    savedErrno = 0;
++    std::string pds = datasetPath(dsn);
++    for (int attempt = 0; attempt < 10; ++attempt) {
++        errno = 0;
++        int rc = dsio_delete_member(pds.c_str(), member.c_str());
++        if (rc == 0) return 0;
++        savedErrno = errno;
++        if (savedErrno == 61) { usleep(50000); continue; }
++        return -1;
++    }
++    return -1;
++}
++
++int dropDatasetRetry(const std::string &dsn, int &savedErrno) {
++    savedErrno = 0;
++    std::string path = datasetPath(dsn);
++    for (int attempt = 0; attempt < 10; ++attempt) {
++        errno = 0;
++        int rc = delete_dataset(path.c_str());
++        if (rc == 0) return 0;
++        savedErrno = errno;
++        if (savedErrno == 61 || savedErrno == EIO) {
++            usleep(50000);
++            continue;
++        }
++        return -1;
++    }
++    return -1;
++}
++
++bool overlayDatasetExists(const PlanOverlay *ov, const std::string &dsn,
++                          bool actualExists) {
++    if (!ov) return actualExists;
++    if (ov->datasetsDropped.count(dsn)) return false;
++    if (ov->datasetsAllocated.count(dsn)) return true;
++    return actualExists;
++}
++
++bool overlayMemberExists(const PlanOverlay *ov, const std::string &dsn,
++                         const std::string &member, bool actualMember) {
++    if (!ov) return actualMember;
++    auto key = std::make_pair(dsn, member);
++    if (ov->membersRemoved.count(key)) return false;
++    if (ov->membersAdded.count(key)) return true;
++    return actualMember;
++}
++
++
++std::string dataForDataset(const dsio_dataset_info_t &info,
++                           const std::vector<std::string> &members,
++                           bool membersKnown = true) {
++    std::ostringstream o;
++    std::string dsorg = info.is_sequential ? "PS" : "PO";
++    std::string dsntype = info.is_pdse ? "PDSE" : (info.is_pds ? "PDS" : "");
++    o << "{\"exists\":true"
++      << ",\"migrated\":" << boolJson(info.migrated != 0)
++      << ",\"dsorg\":" << jsonString(dsorg)
++      << ",\"dsntype\":" << jsonString(dsntype)
++      << ",\"recfm\":" << jsonString(recfmName(info.recfm))
++      << ",\"lrecl\":" << (unsigned long long)info.lrecl
++      << ",\"blksize\":" << (unsigned long long)info.blksize
++      << ",\"membersKnown\":" << boolJson(membersKnown)
++      << ",\"members\":[";
++    for (size_t i = 0; i < members.size(); ++i) {
++        if (i) o << ",";
++        o << jsonString(members[i]);
++    }
++    o << "]}";
++    return o.str();
++}
++
++OpResult opDatasetQuery(const JValue &op, const std::string &id,
++                        const std::string &dsn) {
++    (void)op;
++    dsio_dataset_info_t info;
++    std::vector<std::string> members;
++    bool membersKnown = true;
++    int qerr = 0;
++    if (!queryDatasetRefined(dsn, info, members, membersKnown, qerr))
++        return makeOk(id, "{\"exists\":false}");
++    return makeOk(id, dataForDataset(info, members, membersKnown));
++}
++
++OpResult opDatasetAllocate(const JValue &op, const std::string &id,
++                           const std::string &dsn, const std::string &action,
++                           PlanOverlay *ov) {
++    AllocRequest req;
++    std::string err;
++    if (!parseAllocRequest(op, req, err))
++        return makeError(id, "INVALID_REQUEST", err);
++    dsio_alloc_opts_t opts;
++    if (!allocOptsFromRequest(req, opts, err))
++        return makeError(id, "INVALID_REQUEST", err);
++    std::string precondition = "expectAbsent";
++    if (const JValue *v = field(op, "precondition")) {
++        if (v->type != JValue::STR)
++            return makeError(id, "INVALID_REQUEST", "precondition must be a string");
++        precondition = v->str;
++    }
++    if (precondition != "expectAbsent" &&
++        precondition != "expectAbsentOrCompatible")
++        return makeError(id, "UNSUPPORTED_OPERATION",
++                         "unsupported allocate precondition '" + precondition + "'");
++    dsio_dataset_info_t info;
++    std::vector<std::string> members;
++    bool membersKnown = true;
++    int qerr = 0;
++    bool actualExists = queryDatasetRefined(dsn, info, members, membersKnown, qerr);
++    if (overlayDatasetExists(ov, dsn, actualExists)) {
++        if (precondition == "expectAbsent")
++            return makeError(id, "ALREADY_EXISTS",
++                             "dataset '" + dsn + "' already exists");
++        if (!actualExists) {
++            if (ov) ov->datasetsAllocated.insert(dsn);
++            return makeOk(id, "{\"exists\":true,\"willAllocate\":false,\"reused\":true}");
++        }
++        std::string mismatch;
++        if (!allocationCompatible(dsn, req, info, members, mismatch))
++            return makeError(id, "ATTRIBUTE_MISMATCH", mismatch);
++        if (action != "apply" && ov) {
++            ov->datasetsAllocated.insert(dsn);
++            ov->datasetsDropped.erase(dsn);
++        }
++        return makeOk(id, "{\"exists\":true,\"allocated\":false,\"reused\":true}");
++    }
++    if (action != "apply") {
++        if (ov) {
++            ov->datasetsAllocated.insert(dsn);
++            ov->datasetsDropped.erase(dsn);
++        }
++        return makeOk(id, "{\"exists\":false,\"willAllocate\":true}");
++    }
++    int e = 0;
++    if (allocateDatasetRetry(dsn, opts, e) != 0) {
++        if (e == EEXIST && precondition == "expectAbsentOrCompatible")
++            return makeOk(id, "{\"exists\":true,\"allocated\":false,\"reused\":true}");
++        return makeError(id, errnoCode(e),
++                         errnoMessage("cannot allocate dataset '" + dsn + "'", e));
++    }
++    return makeOk(id, "{\"exists\":true,\"allocated\":true}");
++}
++
++OpResult opVerifyDataset(const JValue &op, const std::string &id,
++                         const std::string &dsn, const std::string &action) {
++    (void)action;
++    dsio_dataset_info_t info;
++    std::vector<std::string> members;
++    bool membersKnown = true;
++    int qerr = 0;
++    if (!queryDatasetRefined(dsn, info, members, membersKnown, qerr))
++        return makeError(id, "NOT_FOUND", "dataset '" + dsn + "' does not exist");
++    AllocRequest req;
++    std::string err;
++    if (!parseAllocRequest(op, req, err))
++        return makeError(id, "INVALID_REQUEST", err);
++    std::string dsorg = info.is_sequential ? "PS" : "PO";
++    std::string dsntype = info.is_pdse ? "PDSE" : (info.is_pds ? "PDS" : "");
++    std::string recfm = recfmName(info.recfm);
++    std::string data = dataForDataset(info, members, membersKnown);
++    if (req.hasDsorg && req.dsorg != dsorg)
++        return makeError(id, "ATTRIBUTE_MISMATCH",
++                         "dsorg mismatch: expected '" + req.dsorg +
++                         "', found '" + dsorg + "'", data);
++    if (req.hasDsntype && req.dsntype != dsntype)
++        return makeError(id, "ATTRIBUTE_MISMATCH",
++                         "dsntype mismatch: expected '" + req.dsntype +
++                         "', found '" + dsntype + "'", data);
++    if (req.hasRecfm && req.recfm != recfm)
++        return makeError(id, "ATTRIBUTE_MISMATCH",
++                         "recfm mismatch: expected '" + req.recfm +
++                         "', found '" + recfm + "'", data);
++    if (req.hasLrecl && !(recfm == "U" && req.lrecl == 0) &&
++        (size_t)req.lrecl != info.lrecl)
++        return makeError(id, "ATTRIBUTE_MISMATCH",
++                         "lrecl mismatch: expected " + std::to_string(req.lrecl) +
++                         ", found " + std::to_string(info.lrecl), data);
++    if (req.hasBlksize && (size_t)req.blksize != info.blksize)
++        return makeError(id, "ATTRIBUTE_MISMATCH",
++                         "blksize mismatch: expected " + std::to_string(req.blksize) +
++                         ", found " + std::to_string(info.blksize), data);
++    return makeOk(id, data);
++}
++
++OpResult opDatasetDrop(const JValue &op, const std::string &id,
++                       const std::string &dsn, const std::string &action,
++                       PlanOverlay *ov) {
++    std::string precondition = "expectEmpty";
++    if (const JValue *v = field(op, "precondition")) {
++        if (v->type != JValue::STR)
++            return makeError(id, "INVALID_REQUEST", "precondition must be a string");
++        precondition = v->str;
++    }
++    if (precondition != "expectEmpty" &&
++        precondition != "expectEmptyOrSkip")
++        return makeError(id, "UNSUPPORTED_OPERATION",
++                         "unsupported drop precondition '" + precondition + "'");
++
++    if (action == "apply" && !ov) {
++        int pfd[2];
++        if (pipe(pfd) != 0)
++            return makeError(id, "INTERNAL_ERROR", "cannot create pipe for drop check");
++        pid_t pid = fork();
++        if (pid < 0) {
++            close(pfd[0]); close(pfd[1]);
++            return makeError(id, "INTERNAL_ERROR", "cannot fork for drop check");
++        }
++        if (pid == 0) {
++            close(pfd[0]);
++            OpResult cr = opDatasetDrop(op, id, dsn, "plan", nullptr);
++            std::string js = resultJson(cr);
++            char st = cr.isError() ? 'E' : (cr.isSkipped() ? 'S' : 'O');
++            std::string out;
++            out.push_back(st);
++            out += js;
++            size_t off = 0;
++            while (off < out.size()) {
++                ssize_t n = write(pfd[1], out.data() + off, out.size() - off);
++                if (n <= 0) break;
++                off += (size_t)n;
++            }
++            close(pfd[1]);
++            _exit(0);
++        }
++        close(pfd[1]);
++        std::string childOut;
++        char buf[4096];
++        for (;;) {
++            ssize_t n = read(pfd[0], buf, sizeof(buf));
++            if (n < 0) {
++                if (errno == EINTR) continue;
++                break;
++            }
++            if (n == 0) break;
++            childOut.append(buf, (size_t)n);
++        }
++        close(pfd[0]);
++        int wstatus = 0;
++        waitpid(pid, &wstatus, 0);
++        if (childOut.empty())
++            return makeError(id, "INTERNAL_ERROR", "drop check produced no result");
++        char st = childOut[0];
++        std::string js = childOut.substr(1);
++        JValue jr;
++        JsonParser jp(js);
++        if (!jp.parse(jr) || jr.type != JValue::OBJ)
++            return makeError(id, "INTERNAL_ERROR", "invalid drop check result");
++        std::string cstatus, ccode, cmsg, perr;
++        rpmzjson::getStr(jr, "status", "result", cstatus, true, perr);
++        rpmzjson::getStr(jr, "errorCode", "result", ccode, false, perr);
++        rpmzjson::getStr(jr, "message", "result", cmsg, false, perr);
++        if (st == 'E') return makeError(id, ccode.empty() ? "INTERNAL_ERROR" : ccode, cmsg);
++        if (st == 'S') return makeSkipped(id, ccode.empty() ? "NOT_FOUND" : ccode, cmsg);
++        const JValue *data = field(jr, "data");
++        const JValue *willDrop = data ? field(*data, "willDrop") : nullptr;
++        bool doDrop = willDrop && willDrop->type == JValue::BOOL && willDrop->b;
++        if (!doDrop)
++            return makeOk(id, "{\"exists\":false,\"dropped\":false}");
++        int e = 0;
++        if (dropDatasetRetry(dsn, e) != 0) {
++            if (e == 67 || e == ENOENT)
++                return makeOk(id, "{\"exists\":false,\"dropped\":false}");
++            return makeError(id, errnoCode(e),
++                             errnoMessage("cannot drop dataset '" + dsn + "'", e));
++        }
++        return makeOk(id, "{\"exists\":false,\"dropped\":true}");
++    }
++
++    dsio_dataset_info_t info;
++    std::vector<std::string> members;
++    bool membersKnown = true;
++    int qerr = 0;
++    bool actualExists = queryDatasetRefined(dsn, info, members, membersKnown, qerr);
++    bool exists = overlayDatasetExists(ov, dsn, actualExists);
++    if (!exists)
++        return makeOk(id, "{\"exists\":false,\"dropped\":false}");
++
++    if (actualExists && (info.is_pds || info.is_pdse) && !membersKnown)
++        return makeError(id, errnoCode(qerr),
++                         errnoMessage("cannot list members of '" + dsn + "'", qerr));
++    std::set<std::string> currentMembers;
++    if (actualExists && (info.is_pds || info.is_pdse)) {
++        currentMembers.insert(members.begin(), members.end());
++    } else if (actualExists && info.is_sequential) {
++        struct stat st;
++        std::string path = datasetPath(dsn);
++        if (stat_dataset(path.c_str(), &st) == 0 && st.st_size > 0)
++            return makeError(id, "MEMBER_CONFLICT",
++                             "sequential dataset '" + dsn + "' is not empty");
++    }
++    if (ov) {
++        for (const auto &m : ov->membersAdded)
++            if (m.first == dsn) currentMembers.insert(m.second);
++        for (const auto &m : ov->membersRemoved)
++            if (m.first == dsn) currentMembers.erase(m.second);
++    }
++    if (!currentMembers.empty()) {
++        if (precondition == "expectEmptyOrSkip")
++            return makeSkipped(id, "MEMBER_CONFLICT",
++                               "dataset '" + dsn +
++                               "' is not empty; preserved", "{}");
++        return makeError(id, "MEMBER_CONFLICT",
++                         "dataset '" + dsn + "' is not empty");
++    }
++
++    if (action != "apply") {
++        if (ov) {
++            ov->datasetsDropped.insert(dsn);
++            ov->datasetsAllocated.erase(dsn);
++            for (auto it = ov->membersAdded.begin(); it != ov->membersAdded.end(); ) {
++                if (it->first == dsn) it = ov->membersAdded.erase(it);
++                else ++it;
++            }
++            for (auto it = ov->membersRemoved.begin(); it != ov->membersRemoved.end(); ) {
++                if (it->first == dsn) it = ov->membersRemoved.erase(it);
++                else ++it;
++            }
++        }
++        return makeOk(id, "{\"exists\":true,\"willDrop\":true}");
++    }
++    int e = 0;
++    if (dropDatasetRetry(dsn, e) != 0) {
++        if (e == 67 || e == ENOENT)
++            return makeOk(id, "{\"exists\":false,\"dropped\":false}");
++        return makeError(id, errnoCode(e),
++                         errnoMessage("cannot drop dataset '" + dsn + "'", e));
++    }
++    return makeOk(id, "{\"exists\":false,\"dropped\":true}");
++}
++
++OpResult opMemberQuery(const JValue &op, const std::string &id,
++                       const std::string &dsn, const std::string &member) {
++    (void)op;
++    int e = 0;
++    bool exists = memberExists(dsn, member, e);
++    if (!exists)
++        return makeOk(id, "{\"exists\":false}");
++    struct stat st;
++    memset(&st, 0, sizeof(st));
++    std::string path = memberPath(dsn, member);
++    long long size = -1;
++    if (stat_dataset(path.c_str(), &st) == 0) size = (long long)st.st_size;
++    std::ostringstream o;
++    o << "{\"exists\":true,\"size\":" << size << "}";
++    return makeOk(id, o.str());
++}
++
++OpResult opMemberWrite(const JValue &op, const std::string &id,
++                       const std::string &dsn, const std::string &member,
++                       const std::string &action, PlanOverlay *ov) {
++    std::string payload;
++    std::string encoding = "binary";
++    std::string precondition = "replaceExisting";
++    std::string err;
++    if (!getStr(op, "payload", "operation", payload, true, err))
++        return makeError(id, "INVALID_REQUEST", err);
++    if (!getStr(op, "encoding", "operation", encoding, false, err))
++        return makeError(id, "INVALID_REQUEST", err);
++    if (!getStr(op, "precondition", "operation", precondition, false, err))
++        return makeError(id, "INVALID_REQUEST", err);
++    if (encoding.empty()) encoding = "binary";
++    if (encoding != "binary" && encoding != "text")
++        return makeError(id, "INVALID_REQUEST",
++                         "invalid member encoding '" + encoding + "'");
++    if (precondition != "expectAbsent" &&
++        precondition != "replaceExisting" &&
++        precondition != "createOrReplace")
++        return makeError(id, "UNSUPPORTED_OPERATION",
++                         "unsupported member.write precondition '" +
++                         precondition + "'");
++    if (payload.empty())
++        return makeError(id, "INVALID_REQUEST", "payload path is empty");
++
++    dsio_dataset_info_t info;
++    int qerr = 0;
++    bool actualDataset = queryDataset(dsn, info, qerr);
++    if (!overlayDatasetExists(ov, dsn, actualDataset))
++        return makeError(id, "NOT_FOUND",
++                         "dataset '" + dsn + "' does not exist");
++    bool actualMember = false;
++    if (actualDataset) actualMember = memberExists(dsn, member, qerr);
++    bool exists = overlayMemberExists(ov, dsn, member, actualMember);
++    if (precondition == "expectAbsent" && exists)
++        return makeError(id, "ALREADY_EXISTS",
++                         "member " + dsn + "(" + member + ") already exists");
++    if (precondition == "replaceExisting" && !exists)
++        return makeError(id, "NOT_FOUND",
++                         "member " + dsn + "(" + member + ") does not exist");
++    /* createOrReplace intentionally allows both absent and existing members. */
++
++    if (action != "apply") {
++        if (ov) {
++            auto key = std::make_pair(dsn, member);
++            ov->membersAdded.insert(key);
++            ov->membersRemoved.erase(key);
++        }
++        return makeOk(id, "{\"exists\":" + boolJson(exists) +
++                         ",\"willWrite\":true,\"encoding\":" +
++                         jsonString(encoding) + "}");
++    }
++
++    errno = 0;
++    int infd = open(payload.c_str(), O_RDONLY);
++    if (infd < 0) {
++        int e = errno;
++        return makeError(id, errnoCode(e),
++                         errnoMessage("cannot open payload '" + payload + "'", e));
++    }
++
++    std::string mpath = memberPath(dsn, member);
++    errno = 0;
++    int outfd = open_dataset(mpath.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0666);
++    if (outfd < 0) {
++        int e = errno;
++        close(infd);
++        return makeError(id, errnoCode(e),
++                         errnoMessage("cannot open member " + dsn + "(" +
++                                      member + ")", e));
++    }
++    if (encoding == "binary") {
++        dsio_ccsid_config_t cfg;
++        memset(&cfg, 0, sizeof(cfg));
++        cfg.conversion_enabled = 0;
++        (void)dsio_set_ccsid_config(outfd, &cfg);
++    }
++    char buf[65536];
++    bool failed = false;
++    int failErrno = 0;
++    for (;;) {
++        ssize_t n = read(infd, buf, sizeof(buf));
++        if (n < 0) {
++            failed = true;
++            failErrno = errno;
++            break;
++        }
++        if (n == 0) break;
++        ssize_t off = 0;
++        while (off < n) {
++            ssize_t w = write_dataset(outfd, buf + off, (size_t)(n - off));
++            if (w <= 0) {
++                failed = true;
++                failErrno = errno ? errno : EIO;
++                break;
++            }
++            off += w;
++        }
++        if (failed) break;
++    }
++    close(infd);
++    if (!failed && close_dataset(outfd) != 0) {
++        failed = true;
++        failErrno = errno ? errno : EIO;
++    } else if (failed) {
++        close_dataset(outfd);
++    }
++    if (failed) {
++        return makeError(id, errnoCode(failErrno),
++                         errnoMessage("cannot write member " + dsn + "(" +
++                                      member + ")", failErrno));
++    }
++    return makeOk(id, "{\"exists\":true,\"written\":true,\"encoding\":" +
++                     jsonString(encoding) + "}");
++}
++
++OpResult opMemberRemove(const JValue &op, const std::string &id,
++                        const std::string &dsn, const std::string &member,
++                        const std::string &action, PlanOverlay *ov) {
++    std::string missing = "ignore";
++    std::string err;
++    if (!getStr(op, "missing", "operation", missing, false, err))
++        return makeError(id, "INVALID_REQUEST", err);
++    if (missing.empty()) missing = "ignore";
++    if (missing != "ignore" && missing != "error")
++        return makeError(id, "INVALID_REQUEST",
++                         "invalid missing behavior '" + missing + "'");
++    dsio_dataset_info_t info;
++    int qerr = 0;
++    bool actualDataset = queryDataset(dsn, info, qerr);
++    bool datasetExists = overlayDatasetExists(ov, dsn, actualDataset);
++    bool actualMember = false;
++    if (actualDataset) actualMember = memberExists(dsn, member, qerr);
++    bool exists = overlayMemberExists(ov, dsn, member, actualMember);
++    if (!datasetExists) exists = overlayMemberExists(ov, dsn, member, false);
++    if (!exists) {
++        if (missing == "ignore")
++            return makeSkipped(id, "NOT_FOUND",
++                               "member " + dsn + "(" + member + ") is already absent",
++                               "{\"exists\":false,\"removed\":false}");
++        return makeError(id, "NOT_FOUND",
++                         "member " + dsn + "(" + member + ") does not exist");
++    }
++    if (action != "apply") {
++        if (ov) {
++            auto key = std::make_pair(dsn, member);
++            ov->membersRemoved.insert(key);
++            ov->membersAdded.erase(key);
++        }
++        return makeOk(id, "{\"exists\":true,\"willRemove\":true}");
++    }
++    int de = 0;
++    if (deleteMemberRetry(dsn, member, de) != 0) {
++        if (de == 67 || de == ENOENT) {
++            if (missing == "ignore")
++                return makeSkipped(id, "NOT_FOUND",
++                                   "member " + dsn + "(" + member + ") is already absent",
++                                   "{\"exists\":false,\"removed\":false}");
++            return makeError(id, "NOT_FOUND",
++                             "member " + dsn + "(" + member + ") does not exist");
++        }
++        return makeError(id, errnoCode(de),
++                         errnoMessage("cannot remove member " + dsn + "(" +
++                                      member + ")", de));
++    }
++    return makeOk(id, "{\"exists\":false,\"removed\":true}");
++}
++
++OpResult opVerifyMember(const JValue &op, const std::string &id,
++                        const std::string &dsn, const std::string &member,
++                        const std::string &action) {
++    (void)action;
++    int e = 0;
++    bool exists = memberExists(dsn, member, e);
++    if (!exists)
++        return makeError(id, "NOT_FOUND",
++                         "member " + dsn + "(" + member + ") does not exist");
++    long long expectedSize = -1;
++    if (const JValue *v = field(op, "size")) {
++        if (v->type != JValue::NUM)
++            return makeError(id, "INVALID_REQUEST", "size must be an integer");
++        expectedSize = (long long)v->num;
++        if (expectedSize < 0)
++            return makeError(id, "INVALID_REQUEST", "size must be non-negative");
++    }
++    std::string expectedDigest;
++    std::string err;
++    if (!getStr(op, "digest", "operation", expectedDigest, false, err))
++        return makeError(id, "INVALID_REQUEST", err);
++    std::string encoding = "binary";
++    if (!getStr(op, "encoding", "operation", encoding, false, err))
++        return makeError(id, "INVALID_REQUEST", err);
++    if (encoding.empty()) encoding = "binary";
++    if (expectedSize < 0 && expectedDigest.empty())
++        return makeOk(id, "{\"exists\":true}");
++
++    std::string mpath = memberPath(dsn, member);
++    errno = 0;
++    int fd = open_dataset(mpath.c_str(), O_RDONLY, 0);
++    if (fd < 0) {
++        int oe = errno;
++        return makeError(id, errnoCode(oe),
++                         errnoMessage("cannot open member " + dsn + "(" +
++                                      member + ")", oe));
++    }
++    if (encoding == "binary") {
++        dsio_ccsid_config_t cfg;
++        memset(&cfg, 0, sizeof(cfg));
++        cfg.conversion_enabled = 0;
++        (void)dsio_set_ccsid_config(fd, &cfg);
++    }
++    DIGEST_CTX ctx = expectedDigest.empty()
++        ? nullptr : rpmDigestInit(PGPHASHALGO_SHA256, RPMDIGEST_NONE);
++    long long total = 0;
++    char buf[65536];
++    bool failed = false;
++    int failErrno = 0;
++    for (;;) {
++        ssize_t n = read_dataset(fd, buf, sizeof(buf));
++        if (n < 0) {
++            failed = true;
++            failErrno = errno ? errno : EIO;
++            break;
++        }
++        if (n == 0) break;
++        total += n;
++        if (ctx) rpmDigestUpdate(ctx, buf, (size_t)n);
++    }
++    close_dataset(fd);
++    if (failed) {
++        if (ctx) rpmDigestFinal(ctx, nullptr, nullptr, 0);
++        return makeError(id, errnoCode(failErrno),
++                         errnoMessage("cannot read member " + dsn + "(" +
++                                      member + ")", failErrno));
++    }
++    std::string actualDigest;
++    if (ctx) {
++        void *digest = nullptr;
++        size_t dlen = 0;
++        if (rpmDigestFinal(ctx, &digest, &dlen, 1) == 0 && digest) {
++            size_t actualLen = 0;
++            while (actualLen < dlen && ((char *)digest)[actualLen] != '\0')
++                ++actualLen;
++            actualDigest.assign((char *)digest, actualLen);
++            free(digest);
++        }
++    }
++    std::ostringstream data;
++    data << "{\"exists\":true,\"size\":" << total;
++    if (!actualDigest.empty())
++        data << ",\"digest\":" << jsonString(actualDigest);
++    data << "}";
++    if (expectedSize >= 0 && total != expectedSize)
++        return makeError(id, "ATTRIBUTE_MISMATCH",
++                         "member size mismatch: expected " +
++                         std::to_string(expectedSize) + ", found " +
++                         std::to_string(total), data.str());
++    if (!expectedDigest.empty()) {
++        std::string exp = expectedDigest;
++        std::string act = actualDigest;
++        std::transform(exp.begin(), exp.end(), exp.begin(),
++                       [](unsigned char c) { return (char)toupper(c); });
++        std::transform(act.begin(), act.end(), act.begin(),
++                       [](unsigned char c) { return (char)toupper(c); });
++        if (exp != act)
++            return makeError(id, "ATTRIBUTE_MISMATCH",
++                             "member digest mismatch", data.str());
++    }
++    return makeOk(id, data.str());
++}
++
++OpResult executeOperation(const JValue &op, const std::string &action,
++                          const std::string &autoId, PlanOverlay *ov) {
++    std::string id = autoId;
++    std::string opname;
++    std::string dsn;
++    std::string err;
++    if (!getStr(op, "id", "operation", id, false, err)) {
++        /* id missing is allowed; default auto id */
++        id = autoId;
++    }
++    if (id.empty()) id = autoId;
++    if (!getStr(op, "op", "operation", opname, true, err))
++        return makeError(id, "INVALID_REQUEST", err);
++    if (!getStr(op, "dsn", "operation", dsn, true, err))
++        return makeError(id, "INVALID_REQUEST", err);
++    if (!validDsn(dsn))
++        return makeError(id, "INVALID_REQUEST", "invalid dataset name '" + dsn + "'");
++
++    if (opname == "dataset.query")
++        return opDatasetQuery(op, id, dsn);
++    if (opname == "dataset.allocate")
++        return opDatasetAllocate(op, id, dsn, action, ov);
++    if (opname == "verify.dataset")
++        return opVerifyDataset(op, id, dsn, action);
++    if (opname == "dataset.drop")
++        return opDatasetDrop(op, id, dsn, action, ov);
++    if (opname == "member.write" || opname == "member.query" ||
++        opname == "member.remove" || opname == "verify.member") {
++        std::string member;
++        if (!getStr(op, "member", "operation", member, true, err))
++            return makeError(id, "INVALID_REQUEST", err);
++        if (!validMember(member))
++            return makeError(id, "INVALID_REQUEST",
++                             "invalid member name '" + member + "'");
++        if (opname == "member.query")
++            return opMemberQuery(op, id, dsn, member);
++        if (opname == "member.write")
++            return opMemberWrite(op, id, dsn, member, action, ov);
++        if (opname == "member.remove")
++            return opMemberRemove(op, id, dsn, member, action, ov);
++        return opVerifyMember(op, id, dsn, member, action);
++    }
++    return makeError(id, "UNSUPPORTED_OPERATION",
++                     "unsupported operation '" + opname + "'");
++}
++
++std::string resultJson(const OpResult &r) {
++    std::ostringstream o;
++    o << "{\"id\":" << jsonString(r.id)
++      << ",\"status\":" << jsonString(r.status);
++    if (!r.errorCode.empty())
++        o << ",\"errorCode\":" << jsonString(r.errorCode);
++    if (!r.message.empty())
++        o << ",\"message\":" << jsonString(r.message);
++    o << ",\"data\":" << (r.dataJson.empty() ? "{}" : r.dataJson) << "}";
++    return o.str();
++}
++
++std::string responseJson(const std::string &status,
++                         const std::vector<std::string> &resultJsons) {
++    std::ostringstream o;
++    o << "{\"protocolVersion\":1,\"status\":" << jsonString(status)
++      << ",\"results\":[";
++    for (size_t i = 0; i < resultJsons.size(); ++i) {
++        if (i) o << ",";
++        o << resultJsons[i];
++    }
++    o << "]}";
++    return o.str();
++}
++
++struct ChildRunResult {
++    bool ok = false;
++    char status = 'E';
++    std::string resultJson;
++};
++
++ChildRunResult runOperationInChild(const JValue &op,
++                                   const std::string &action,
++                                   const std::string &autoId) {
++    ChildRunResult res;
++    int pfd[2];
++    if (pipe(pfd) != 0) {
++        res.resultJson = resultJson(makeError(autoId, "INTERNAL_ERROR",
++                                              "cannot create helper pipe"));
++        return res;
++    }
++    pid_t pid = fork();
++    if (pid < 0) {
++        close(pfd[0]); close(pfd[1]);
++        res.resultJson = resultJson(makeError(autoId, "INTERNAL_ERROR",
++                                              "cannot fork helper child"));
++        return res;
++    }
++    if (pid == 0) {
++        close(pfd[0]);
++        OpResult r = executeOperation(op, action, autoId, nullptr);
++        std::string js = resultJson(r);
++        char st = r.isError() ? 'E' : (r.isSkipped() ? 'S' : 'O');
++        std::string out;
++        out.push_back(st);
++        out += js;
++        size_t off = 0;
++        while (off < out.size()) {
++            ssize_t n = write(pfd[1], out.data() + off, out.size() - off);
++            if (n <= 0) break;
++            off += (size_t)n;
++        }
++        close(pfd[1]);
++        _exit(0);
++    }
++    close(pfd[1]);
++    std::string childOut;
++    char buf[4096];
++    for (;;) {
++        ssize_t n = read(pfd[0], buf, sizeof(buf));
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            break;
++        }
++        if (n == 0) break;
++        childOut.append(buf, (size_t)n);
++    }
++    close(pfd[0]);
++    int wstatus = 0;
++    waitpid(pid, &wstatus, 0);
++    if (childOut.empty()) {
++        res.resultJson = resultJson(makeError(autoId, "INTERNAL_ERROR",
++                                              "helper child produced no result"));
++        return res;
++    }
++    res.ok = true;
++    res.status = childOut[0];
++    res.resultJson = childOut.substr(1);
++    return res;
++}
++
++std::string readAllStdin() {
++    std::string data;
++    char buf[65536];
++    for (;;) {
++        ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            break;
++        }
++        if (n == 0) break;
++        data.append(buf, (size_t)n);
++    }
++    return data;
++}
++
++void writeAllStdout(const std::string &s) {
++    size_t off = 0;
++    while (off < s.size()) {
++        ssize_t n = write(STDOUT_FILENO, s.data() + off, s.size() - off);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            break;
++        }
++        off += (size_t)n;
++    }
++}
++
++} /* anonymous namespace */
++
++int main() {
++    __get_instance()->set_ds_support_mode(DS_SUPPORT_YES);
++    std::string input = readAllStdin();
++    JValue root;
++    JsonParser parser(input);
++    std::string err;
++    auto emitFatal = [&](const std::string &msg) {
++        std::vector<std::string> results;
++        results.push_back(resultJson(makeError("request", "INVALID_REQUEST", msg)));
++        std::string out = responseJson("error", results);
++        writeAllStdout(out);
++        return 1;
++    };
++    if (!parser.parse(root))
++        return emitFatal("invalid request JSON: " + parser.err);
++    if (!onlyFields(root, {"protocolVersion","action","transactionId","operations"},
++                    "request", err))
++        return emitFatal(err);
++    int protocolVersion = 0;
++    if (!getInt(root, "protocolVersion", "request", protocolVersion, true, err))
++        return emitFatal(err);
++    if (protocolVersion != 1)
++        return emitFatal("unsupported protocolVersion");
++    std::string action;
++    if (!getStr(root, "action", "request", action, true, err))
++        return emitFatal(err);
++    if (action != "plan" && action != "apply" && action != "verify")
++        return emitFatal("action must be plan, apply, or verify");
++    const JValue *ops = field(root, "operations");
++    if (!ops || ops->type != JValue::ARR)
++        return emitFatal("operations must be an array");
++
++    PlanOverlay overlay;
++    PlanOverlay *overlayPtr = (action == "plan") ? &overlay : nullptr;
++    std::vector<std::string> results;
++    int okCount = 0;
++    int errorCount = 0;
++    bool applyStopped = false;
++    for (size_t i = 0; i < ops->arr.size(); ++i) {
++        std::string autoId = "op" + std::to_string(i);
++        if (action == "apply" && applyStopped) {
++            OpResult skipped = makeSkipped(autoId, "NOT_RUN",
++                                           "operation not executed after earlier failure");
++            results.push_back(resultJson(skipped));
++            continue;
++        }
++        if (action != "plan") {
++            ChildRunResult cr = runOperationInChild(ops->arr[i], action, autoId);
++            if (cr.ok) {
++                if (cr.status == 'E') {
++                    ++errorCount;
++                    if (action == "apply") applyStopped = true;
++                } else if (cr.status == 'S') {
++                    /* skipped */
++                } else {
++                    ++okCount;
++                }
++                results.push_back(cr.resultJson);
++            } else {
++                ++errorCount;
++                if (action == "apply") applyStopped = true;
++                results.push_back(cr.resultJson);
++            }
++            continue;
++        }
++        OpResult r = executeOperation(ops->arr[i], action, autoId, overlayPtr);
++        if (r.isError()) {
++            ++errorCount;
++        } else if (r.isSkipped()) {
++            /* skipped is not a hard failure */
++        } else {
++            ++okCount;
++        }
++        results.push_back(resultJson(r));
++    }
++    std::string overall;
++    if (errorCount == 0) overall = "ok";
++    else if (okCount > 0) overall = "partial";
++    else overall = "error";
++    writeAllStdout(responseJson(overall, results));
++    return (overall == "ok") ? 0 : 1;
++}

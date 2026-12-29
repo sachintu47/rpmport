@@ -46,8 +46,11 @@ RPM and SMP/E are independent package managers with independent databases.
 - RPM must not read, write, reference, or update SMP/E CSI data.
 - RPM must not invoke SMP/E commands (`GIMSMP`, RECEIVE, APPLY, ACCEPT, RESTORE,
   etc.) as part of normal transactions.
-- RPM must not remove, modify, adopt, or overwrite unowned/SMP/E-managed data
-  sets or members by default.
+- RPM does not use SMP/E concepts, the CSI, or SMP/E commands to make ownership
+  decisions. Dataset/member name collisions with existing objects follow normal
+  RPM file replacement semantics (existing compatible datasets and same-name
+  members are reused/overwritten and recorded as RPM-owned; unrelated sibling
+  members are preserved).
 - SMP/E concepts (FMID, SYSMOD, PTF, RELFILE, DISTLIB, SYSLIB, DDDEF, CSI zones,
   APPLY/ACCEPT) are not part of the core v1 manifest or transaction semantics.
 - Any future SMP/E interoperability is an optional offline adapter that does not
@@ -366,16 +369,18 @@ Before any mutation, RPM plans the transaction using only RPM-owned state:
 1. Resolve logical libraries to actual DSNs from manifest + site root.
 2. Validate naming/allocation rules.
 3. Determine dataset disposition:
-   - `own`: create if absent; if present and RPM-owned, check compatibility; if
-     present and unowned/foreign, fail (no automatic adoption).
+   - `own`: create if absent; if present and unowned/foreign, adopt it if
+     compatible with the declared attributes, otherwise fail with
+     `ATTRIBUTE_MISMATCH`; if RPM-owned by the same package, check compatibility;
+     if RPM-owned by another package, fail with `DATASET_OWNERSHIP_CONFLICT`.
    - `use`: dataset must exist (or be created by another package in the same
      transaction) and must satisfy declared/checked attributes; never change
      its attributes.
 4. Check member ownership:
    - creating a member owned by another RPM package with conflicting content is
-     a conflict,
-   - creating a member when an unowned/foreign member already exists fails by
-     default (explicit operator override may be provided outside normal policy),
+     a conflict; identical content may be co-owned,
+   - an existing unowned/foreign same-name member is overwritten and becomes
+     RPM-owned, following normal RPM file replacement semantics,
    - replacing a member owned by the same package on upgrade is allowed.
 5. Compute obsolete members on upgrade and last-owner removals on erase.
 
@@ -414,8 +419,40 @@ Working tags:
 - `RPMTAG_ZOS_DATASET_OWNERSHIP` — resolved installed ownership written by RPM
   transaction integration before rpmdb commit.
 
-Exact tag layout/encoding to be finalized in M2/M3; both remain in the single
-RPM database.
+Implemented ownership tag layout (schemaVersion 1, canonical JSON string):
+
+```json
+{
+  "schemaVersion": 1,
+  "root": "PKG",
+  "libraries": [
+    {
+      "library": "SRC",
+      "role": "SRC",
+      "scope": "package",
+      "ownership": "own",
+      "dsn": "PKG.BRW.SRC",
+      "allocation": {
+        "dsorg": "PO", "dsntype": "PDS", "recfm": "FB",
+        "lrecl": 80, "blksize": 27920, "directoryBlocks": 20,
+        "space": { "unit": "CYL", "primary": 10, "secondary": 5 }
+      },
+      "members": [
+        {
+          "name": "TESTMEM",
+          "payload": "usr/lib/zos/pkg-payload/brw/SRC/TESTMEM",
+          "encoding": "binary",
+          "digest": "sha256-hex",
+          "size": 2060
+        }
+      ]
+    }
+  ]
+}
+```
+
+`encoding` is optional (`binary`/`text`), and `digest`/`size` are optional
+captured RPM file metadata. Both tags remain in the single RPM database.
 
 ---
 
@@ -564,7 +601,7 @@ The following decisions are accepted as the M0 baseline for M1/M2 implementation
 | D6 | zoslib generic capability gaps | Accepted as listed in section 6; additions must remain generic dataset primitives with no RPM/SMP/E policy. |
 | D7 | RPM integration point | Accepted for MVP: small built-in RPM transaction integration module plus external helper process. Plugin support is not required and remains optional/deferred for non-core extensions. |
 | D8 | HFS/zFS files | Ordinary USS files handled by RPM's normal file model; not part of the v1 dataset schema. |
-| D9 | SMP/E boundary | RPM and SMP/E remain separate entities with separate databases; no CSI access, no SMP/E command invocation, no unowned/SMP/E-managed member modification by default. |
+| D9 | SMP/E boundary | RPM and SMP/E remain separate entities with separate databases; no CSI access and no SMP/E command invocation. Dataset/member name collisions follow normal RPM file replacement semantics; unrelated sibling members are preserved and non-empty datasets are retained on erase. |
 | D10 | Dataset source declaration | Lives only in `members[].source` in the manifest. Standard `SourceN: //...` dataset lines are not used. Patched rpmbuild snapshots sources into the SRPM and auto-stages/auto-includes source-derived member payloads. |
 
 ### M0 artifact checklist

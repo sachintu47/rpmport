@@ -1,9 +1,9 @@
 diff --git a/lib/rpmzdataset.cc b/lib/rpmzdataset.cc
 new file mode 100644
-index 0000000..e02dbc3
+index 0000000..233c582
 --- /dev/null
 +++ b/lib/rpmzdataset.cc
-@@ -0,0 +1,1658 @@
+@@ -0,0 +1,1383 @@
 +#include "system.h"
 +
 +#include <algorithm>
@@ -28,246 +28,12 @@ index 0000000..e02dbc3
 +#include <rpm/rpmlog.h>
 +#include <rpm/rpmts.h>
 +
++#include "rpmzjson.hh"
 +#include "rpmzdataset.hh"
 +
 +namespace {
 +
-+struct JValue {
-+    enum Type { NUL, BOOL, NUM, STR, ARR, OBJ } type = NUL;
-+    bool b = false;
-+    double num = 0;
-+    std::string str;
-+    std::vector<JValue> arr;
-+    std::vector<std::pair<std::string, JValue>> obj;
-+};
-+
-+struct JsonParser {
-+    const std::string &s;
-+    size_t pos = 0;
-+    std::string err;
-+
-+    explicit JsonParser(const std::string &src) : s(src) {}
-+
-+    void ws() {
-+        while (pos < s.size() &&
-+               (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r'))
-+            ++pos;
-+    }
-+
-+    bool fail(const std::string &m) {
-+        if (err.empty())
-+            err = m + " at byte " + std::to_string(pos);
-+        return false;
-+    }
-+
-+    static void utf8(std::string &out, unsigned cp) {
-+        if (cp <= 0x7f) out.push_back((char)cp);
-+        else if (cp <= 0x7ff) {
-+            out.push_back((char)(0xc0 | (cp >> 6)));
-+            out.push_back((char)(0x80 | (cp & 0x3f)));
-+        } else {
-+            out.push_back((char)(0xe0 | (cp >> 12)));
-+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3f)));
-+            out.push_back((char)(0x80 | (cp & 0x3f)));
-+        }
-+    }
-+
-+    bool string(std::string &out) {
-+        if (pos >= s.size() || s[pos] != '"') return fail("expected string");
-+        ++pos;
-+        out.clear();
-+        while (pos < s.size()) {
-+            unsigned char c = (unsigned char)s[pos++];
-+            if (c == '"') return true;
-+            if (c < 0x20) return fail("control character in string");
-+            if (c != '\\') { out.push_back((char)c); continue; }
-+            if (pos >= s.size()) return fail("unterminated escape");
-+            char e = s[pos++];
-+            switch (e) {
-+                case '"': out.push_back('"'); break;
-+                case '\\': out.push_back('\\'); break;
-+                case '/': out.push_back('/'); break;
-+                case 'b': out.push_back('\b'); break;
-+                case 'f': out.push_back('\f'); break;
-+                case 'n': out.push_back('\n'); break;
-+                case 'r': out.push_back('\r'); break;
-+                case 't': out.push_back('\t'); break;
-+                case 'u': {
-+                    if (pos + 4 > s.size()) return fail("bad unicode escape");
-+                    unsigned cp = 0;
-+                    for (int i = 0; i < 4; ++i) {
-+                        char h = s[pos++];
-+                        cp <<= 4;
-+                        if (h >= '0' && h <= '9') cp |= h - '0';
-+                        else if (h >= 'a' && h <= 'f') cp |= h - 'a' + 10;
-+                        else if (h >= 'A' && h <= 'F') cp |= h - 'A' + 10;
-+                        else return fail("bad unicode escape");
-+                    }
-+                    utf8(out, cp);
-+                    break;
-+                }
-+                default: return fail("bad escape");
-+            }
-+        }
-+        return fail("unterminated string");
-+    }
-+
-+    bool number(JValue &v) {
-+        size_t start = pos;
-+        if (pos < s.size() && s[pos] == '-') ++pos;
-+        if (pos >= s.size() || !isdigit((unsigned char)s[pos]))
-+            return fail("bad number");
-+        if (s[pos] == '0') ++pos;
-+        else while (pos < s.size() && isdigit((unsigned char)s[pos])) ++pos;
-+        if (pos < s.size() && s[pos] == '.') {
-+            ++pos;
-+            if (pos >= s.size() || !isdigit((unsigned char)s[pos]))
-+                return fail("bad fraction");
-+            while (pos < s.size() && isdigit((unsigned char)s[pos])) ++pos;
-+        }
-+        if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
-+            ++pos;
-+            if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) ++pos;
-+            if (pos >= s.size() || !isdigit((unsigned char)s[pos]))
-+                return fail("bad exponent");
-+            while (pos < s.size() && isdigit((unsigned char)s[pos])) ++pos;
-+        }
-+        char *end = nullptr;
-+        std::string tok = s.substr(start, pos - start);
-+        v.type = JValue::NUM;
-+        v.num = strtod(tok.c_str(), &end);
-+        if (!end || *end) return fail("bad number");
-+        return true;
-+    }
-+
-+    bool value(JValue &v, int depth = 0) {
-+        if (depth > 64) return fail("JSON too deeply nested");
-+        ws();
-+        if (pos >= s.size()) return fail("unexpected end of JSON");
-+        char c = s[pos];
-+        if (c == '{') {
-+            ++pos;
-+            v.type = JValue::OBJ;
-+            ws();
-+            if (pos < s.size() && s[pos] == '}') { ++pos; return true; }
-+            std::set<std::string> keys;
-+            for (;;) {
-+                ws();
-+                std::string k;
-+                if (!string(k)) return false;
-+                if (!keys.insert(k).second) return fail("duplicate key: " + k);
-+                ws();
-+                if (pos >= s.size() || s[pos] != ':') return fail("expected ':'");
-+                ++pos;
-+                JValue child;
-+                if (!value(child, depth + 1)) return false;
-+                v.obj.push_back({k, std::move(child)});
-+                ws();
-+                if (pos < s.size() && s[pos] == ',') { ++pos; continue; }
-+                if (pos < s.size() && s[pos] == '}') { ++pos; return true; }
-+                return fail("expected ',' or '}'");
-+            }
-+        }
-+        if (c == '[') {
-+            ++pos;
-+            v.type = JValue::ARR;
-+            ws();
-+            if (pos < s.size() && s[pos] == ']') { ++pos; return true; }
-+            for (;;) {
-+                JValue child;
-+                if (!value(child, depth + 1)) return false;
-+                v.arr.push_back(std::move(child));
-+                ws();
-+                if (pos < s.size() && s[pos] == ',') { ++pos; continue; }
-+                if (pos < s.size() && s[pos] == ']') { ++pos; return true; }
-+                return fail("expected ',' or ']'");
-+            }
-+        }
-+        if (c == '"') {
-+            v.type = JValue::STR;
-+            return string(v.str);
-+        }
-+        if (s.compare(pos, 4, "true") == 0) {
-+            v.type = JValue::BOOL; v.b = true; pos += 4; return true;
-+        }
-+        if (s.compare(pos, 5, "false") == 0) {
-+            v.type = JValue::BOOL; v.b = false; pos += 5; return true;
-+        }
-+        if (s.compare(pos, 4, "null") == 0) {
-+            v.type = JValue::NUL; pos += 4; return true;
-+        }
-+        if (c == '-' || isdigit((unsigned char)c)) return number(v);
-+        return fail("unexpected character");
-+    }
-+
-+    bool parse(JValue &v) {
-+        if (!value(v)) return false;
-+        ws();
-+        if (pos != s.size()) return fail("trailing content");
-+        return true;
-+    }
-+};
-+
-+const JValue *field(const JValue &o, const char *name) {
-+    if (o.type != JValue::OBJ) return nullptr;
-+    for (auto const &kv : o.obj)
-+        if (kv.first == name) return &kv.second;
-+    return nullptr;
-+}
-+
-+bool onlyFields(const JValue &o, std::initializer_list<const char *> allowed,
-+                const std::string &where, std::string &err) {
-+    if (o.type != JValue::OBJ) { err = where + " must be an object"; return false; }
-+    for (auto const &kv : o.obj) {
-+        bool ok = false;
-+        for (const char *a : allowed)
-+            if (kv.first == a) { ok = true; break; }
-+        if (!ok) { err = where + ": unknown field '" + kv.first + "'"; return false; }
-+    }
-+    return true;
-+}
-+
-+bool getStr(const JValue &o, const char *name, const std::string &where,
-+            std::string &out, bool required, std::string &err) {
-+    const JValue *v = field(o, name);
-+    if (!v) {
-+        if (required) { err = where + ": missing field '" + name + "'"; return false; }
-+        return true;
-+    }
-+    if (v->type != JValue::STR) { err = where + "." + name + " must be a string"; return false; }
-+    out = v->str;
-+    return true;
-+}
-+
-+bool getInt(const JValue &o, const char *name, const std::string &where,
-+            int &out, bool required, std::string &err) {
-+    const JValue *v = field(o, name);
-+    if (!v) {
-+        if (required) { err = where + ": missing field '" + name + "'"; return false; }
-+        return true;
-+    }
-+    if (v->type != JValue::NUM || v->num != (double)(long long)v->num) {
-+        err = where + "." + name + " must be an integer";
-+        return false;
-+    }
-+    out = (int)v->num;
-+    return true;
-+}
-+
-+bool getI64(const JValue &o, const char *name, const std::string &where,
-+            long long &out, bool required, std::string &err) {
-+    const JValue *v = field(o, name);
-+    if (!v) {
-+        if (required) { err = where + ": missing field '" + name + "'"; return false; }
-+        return true;
-+    }
-+    if (v->type != JValue::NUM) {
-+        err = where + "." + name + " must be an integer";
-+        return false;
-+    }
-+    out = (long long)v->num;
-+    return true;
-+}
++using namespace rpmzjson;
 +
 +bool validChars(const std::string &s, bool allowHyphen, size_t maxlen) {
 +    if (s.empty() || s.size() > maxlen) return false;
@@ -488,28 +254,6 @@ index 0000000..e02dbc3
 +        return false;
 +    }
 +    return true;
-+}
-+
-+std::string jsonEscape(const std::string &s) {
-+    std::string out;
-+    for (unsigned char c : s) {
-+        switch (c) {
-+            case '"': out += "\\\""; break;
-+            case '\\': out += "\\\\"; break;
-+            case '\b': out += "\\b"; break;
-+            case '\f': out += "\\f"; break;
-+            case '\n': out += "\\n"; break;
-+            case '\r': out += "\\r"; break;
-+            case '\t': out += "\\t"; break;
-+            default:
-+                if (c < 0x20) {
-+                    char buf[8];
-+                    snprintf(buf, sizeof(buf), "\\u%04x", c);
-+                    out += buf;
-+                } else out.push_back((char)c);
-+        }
-+    }
-+    return out;
 +}
 +
 +void appendAllocationJson(std::ostringstream &o, const ZosDatasetAllocation &a) {
@@ -807,13 +551,19 @@ index 0000000..e02dbc3
 +            for (size_t j = 0; j < jm->arr.size(); ++j) {
 +                const JValue &mv = jm->arr[j];
 +                std::string mwhere = where + ".members[" + std::to_string(j) + "]";
-+                if (!onlyFields(mv, {"name","payload","digest","size"},
++                if (!onlyFields(mv, {"name","payload","encoding","digest","size"},
 +                                mwhere, err)) return false;
 +                ZosDatasetOwnedMember mem;
 +                if (!getStr(mv, "name", mwhere, mem.name, true, err) ||
 +                    !getStr(mv, "payload", mwhere, mem.payload, false, err) ||
++                    !getStr(mv, "encoding", mwhere, mem.encoding, false, err) ||
 +                    !getStr(mv, "digest", mwhere, mem.digest, false, err))
 +                    return false;
++                if (!mem.encoding.empty() && mem.encoding != "binary" &&
++                    mem.encoding != "text") {
++                    err = mwhere + " invalid encoding '" + mem.encoding + "'";
++                    return false;
++                }
 +                if (!validMember(mem.name)) {
 +                    err = mwhere + " invalid member name '" + mem.name + "'";
 +                    return false;
@@ -901,6 +651,7 @@ index 0000000..e02dbc3
 +        ZosDatasetOwnedMember om;
 +        om.name = mm.name;
 +        om.payload = mm.payload;
++        om.encoding = mm.encoding;
 +        auto mi = memberInfo.find(normalizePayloadPath(mm.payload));
 +        if (mi != memberInfo.end()) {
 +            om.digest = mi->second.digest;
@@ -933,6 +684,8 @@ index 0000000..e02dbc3
 +            o << "{\"name\":\"" << jsonEscape(m.name) << "\"";
 +            if (!m.payload.empty())
 +                o << ",\"payload\":\"" << jsonEscape(m.payload) << "\"";
++            if (!m.encoding.empty())
++                o << ",\"encoding\":\"" << jsonEscape(m.encoding) << "\"";
 +            if (!m.digest.empty())
 +                o << ",\"digest\":\"" << jsonEscape(m.digest) << "\"";
 +            if (m.size >= 0)
@@ -1221,13 +974,11 @@ index 0000000..e02dbc3
 +    std::map<MemberKey, std::vector<MemberRef>> survivingMembersByKey;
 +    std::map<MemberKey, std::vector<MemberRef>> incomingMembersByKey;
 +    std::map<MemberKey, std::vector<MemberRef>> finalMembersByKey;
-+    std::set<std::string> installedMemberDsns;
 +    std::set<std::string> finalMemberDsns;
 +
 +    for (const auto &pkg : installedPkgs) {
 +        if (!pkg.hasOwnership) continue;
-+        indexPackage(pkg, installedLibsByDsn, installedMembersByKey,
-+                     &installedMemberDsns);
++        indexPackage(pkg, installedLibsByDsn, installedMembersByKey);
 +        if (!removedNames.count(pkg.name)) {
 +            indexPackage(pkg, survivingLibsByDsn, survivingMembersByKey,
 +                         &finalMemberDsns);
@@ -1346,23 +1097,6 @@ index 0000000..e02dbc3
 +                continue;
 +            }
 +
-+            bool installedRef = !installedLibsByDsn[dsn].empty() ||
-+                                installedMemberDsns.count(dsn);
-+            if (installedRef) {
-+                addIssue(plan, "DATASET_FOREIGN_CONFLICT",
-+                         "cannot adopt pre-existing/unowned dataset '" + dsn + "'",
-+                         pkg.name, "", dsn);
-+                conflict = true;
-+            }
-+            if (obs && obs->known) {
-+                if (obs->exists) {
-+                    addIssue(plan, "DATASET_FOREIGN_CONFLICT",
-+                             "dataset '" + dsn +
-+                             "' already exists but is not owned by this RPM package",
-+                             pkg.name, "", dsn);
-+                    conflict = true;
-+                }
-+            }
 +            if (!conflict) {
 +                ZosDatasetPlanOp op;
 +                op.kind = ZosDatasetPlanOpKind::DatasetCreate;
@@ -1374,10 +1108,8 @@ index 0000000..e02dbc3
 +                op.dsn = dsn;
 +                op.allocation = lib.allocation;
 +                op.reason = (lib.scope == "shared")
-+                    ? "allocate shared provider-owned dataset"
-+                    : "allocate package-owned dataset";
-+                if (!obs || !obs->known)
-+                    op.reason += "; helper preflight must confirm absent";
++                    ? "create or adopt compatible shared provider-owned dataset"
++                    : "create or adopt compatible package-owned dataset";
 +                plan.operations.push_back(std::move(op));
 +            }
 +        }
@@ -1388,14 +1120,6 @@ index 0000000..e02dbc3
 +        for (const auto &lib : pkg.ownership.libraries) {
 +            for (const auto &mem : lib.members) {
 +                MemberKey key{lib.dsn, mem.name};
-+                const ZosDatasetObservation *obs = findObservation(request, lib.dsn);
-+                if (obs && obs->known &&
-+                    obs->foreignMembers.count(mem.name)) {
-+                    addIssue(plan, "FOREIGN_MEMBER_CONFLICT",
-+                             "foreign/unowned member " + lib.dsn + "(" +
-+                             mem.name + ") already exists",
-+                             pkg.name, "", lib.dsn, mem.name);
-+                }
 +                for (const auto &ref : survivingMembersByKey[key]) {
 +                    if (ref.pkg->name == pkg.name) continue;
 +                    if (!contentCompatible(mem, *ref.mem)) {
@@ -1457,6 +1181,7 @@ index 0000000..e02dbc3
 +                op.dsn = lib.dsn;
 +                op.member = mem.name;
 +                op.payload = mem.payload;
++                op.encoding = mem.encoding;
 +                op.digest = mem.digest;
 +                op.size = mem.size;
 +                op.reason += "; never touch foreign/unowned members";

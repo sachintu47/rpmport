@@ -1,0 +1,582 @@
+diff --git a/lib/rpmzds.cc b/lib/rpmzds.cc
+new file mode 100644
+index 0000000..84a25ed
+--- /dev/null
++++ b/lib/rpmzds.cc
+@@ -0,0 +1,576 @@
++#include "system.h"
++
++#include <cerrno>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include <fcntl.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <rpm/header.h>
++#include <rpm/rpmlib.h>
++#include <rpm/rpmlog.h>
++#include <rpm/rpmmacro.h>
++#include <rpm/rpmtag.h>
++#include <rpm/rpmte.h>
++#include <rpm/rpmts.h>
++
++#include "rpmts_internal.hh"
++#include "rpmzds.hh"
++#include "rpmzdataset.hh"
++#include "rpmzjson.hh"
++
++#ifndef LIBRPMALIAS_EXECPATH
++#define LIBRPMALIAS_EXECPATH ""
++#endif
++
++namespace {
++
++using namespace rpmzjson;
++
++struct ZdsTxnOp {
++    ZosDatasetPlanOpKind kind;
++    std::string package;
++    std::string helperOp;
++    bool applied = false;
++};
++
++struct ZdsTxnContext {
++    std::string root;
++    std::string helper;
++    std::string txnId;
++    std::vector<ZdsTxnOp> ops;
++    std::map<std::string, std::string> ownershipByPkg;
++};
++
++struct HelperOpResult {
++    std::string id;
++    std::string status;
++    std::string errorCode;
++    std::string message;
++};
++
++struct HelperResponse {
++    bool parsed = false;
++    std::string status;
++    std::string parseError;
++    std::vector<HelperOpResult> results;
++
++    bool ok() const {
++        if (!parsed || status != "ok") return false;
++        for (const auto &r : results)
++            if (r.status == "error") return false;
++        return true;
++    }
++};
++
++std::string expandMacroString(const char *expr) {
++    char *s = rpmExpand(expr, NULL);
++    std::string out = s ? s : "";
++    free(s);
++    return out;
++}
++
++std::string findHelperPath() {
++    std::string p = expandMacroString("%{?_zds_helper}");
++    if (!p.empty()) return p;
++    const char *env = getenv("RPM_ZDS_HELPER");
++    if (env && *env) return env;
++    if (LIBRPMALIAS_EXECPATH[0]) {
++        return std::string(LIBRPMALIAS_EXECPATH) + "/rpmzds-helper";
++    }
++    return "rpmzds-helper";
++}
++
++std::string getDatasetRoot() {
++    std::string root = expandMacroString("%{?_zds_root}");
++    while (!root.empty() && (root.back() == ' ' || root.back() == '\t'))
++        root.pop_back();
++    size_t start = 0;
++    while (start < root.size() && (root[start] == ' ' || root[start] == '\t'))
++        ++start;
++    if (start) root.erase(0, start);
++    if (root.empty()) root = "PKG";
++    return root;
++}
++
++std::string normalizePayloadPath(std::string p) {
++    while (!p.empty() && p[0] == '/') p.erase(0, 1);
++    return p;
++}
++
++std::string installedPayloadPath(rpmts ts, const std::string &payload) {
++    std::string norm = normalizePayloadPath(payload);
++    std::string root = rpmtsRootDir(ts) ? rpmtsRootDir(ts) : "/";
++    while (root.size() > 1 && root.back() == '/') root.pop_back();
++    if (root == "/") return "/" + norm;
++    return root + "/" + norm;
++}
++
++void appendJsonStringField(std::ostringstream &o, const char *name,
++                           const std::string &value, bool first = false) {
++    if (!first) o << ',';
++    o << "\"" << name << "\":\"" << jsonEscape(value) << "\"";
++}
++
++void appendJsonIntField(std::ostringstream &o, const char *name, int value) {
++    o << ",\"" << name << "\":" << value;
++}
++
++std::string makeAllocFields(const ZosDatasetAllocation &a) {
++    std::ostringstream o;
++    o << "\"dsorg\":\"" << jsonEscape(a.dsorg) << "\""
++      << ",\"dsntype\":\"" << jsonEscape(a.dsntype) << "\""
++      << ",\"recfm\":\"" << jsonEscape(a.recfm) << "\""
++      << ",\"lrecl\":" << a.lrecl
++      << ",\"blksize\":" << a.blksize
++      << ",\"directoryBlocks\":" << a.directoryBlocks
++      << ",\"unit\":\"" << jsonEscape(a.unit) << "\""
++      << ",\"primary\":" << a.primary
++      << ",\"secondary\":" << a.secondary;
++    if (!a.volser.empty())
++        o << ",\"volser\":\"" << jsonEscape(a.volser) << "\"";
++    if (!a.dataclass.empty())
++        o << ",\"dataclass\":\"" << jsonEscape(a.dataclass) << "\"";
++    if (!a.storageclass.empty())
++        o << ",\"storageclass\":\"" << jsonEscape(a.storageclass) << "\"";
++    if (!a.managementclass.empty())
++        o << ",\"managementclass\":\"" << jsonEscape(a.managementclass) << "\"";
++    return o.str();
++}
++
++std::string makeHelperOp(rpmts ts, const std::string &id,
++                         const ZosDatasetPlanOp &op) {
++    std::ostringstream o;
++    o << "{\"id\":\"" << jsonEscape(id) << "\"";
++    switch (op.kind) {
++        case ZosDatasetPlanOpKind::DatasetCreate:
++            o << ",\"op\":\"dataset.allocate\""
++              << ",\"dsn\":\"" << jsonEscape(op.dsn) << "\""
++              << ",\"precondition\":\"expectAbsentOrCompatible\","
++              << makeAllocFields(op.allocation);
++            break;
++        case ZosDatasetPlanOpKind::DatasetUse:
++            o << ",\"op\":\"verify.dataset\""
++              << ",\"dsn\":\"" << jsonEscape(op.dsn) << "\"";
++            break;
++        case ZosDatasetPlanOpKind::MemberInstall:
++        case ZosDatasetPlanOpKind::MemberReplace:
++            o << ",\"op\":\"member.write\""
++              << ",\"dsn\":\"" << jsonEscape(op.dsn) << "\""
++              << ",\"member\":\"" << jsonEscape(op.member) << "\""
++              << ",\"payload\":\""
++              << jsonEscape(installedPayloadPath(ts, op.payload)) << "\""
++              << ",\"encoding\":\""
++              << jsonEscape(op.encoding.empty() ? "binary" : op.encoding) << "\""
++              << ",\"precondition\":\"createOrReplace\"";
++            break;
++        case ZosDatasetPlanOpKind::MemberRemove:
++            o << ",\"op\":\"member.remove\""
++              << ",\"dsn\":\"" << jsonEscape(op.dsn) << "\""
++              << ",\"member\":\"" << jsonEscape(op.member) << "\""
++              << ",\"missing\":\"ignore\"";
++            break;
++        case ZosDatasetPlanOpKind::DatasetDrop:
++            o << ",\"op\":\"dataset.drop\""
++              << ",\"dsn\":\"" << jsonEscape(op.dsn) << "\""
++              << ",\"precondition\":\"expectEmptyOrSkip\"";
++            break;
++        case ZosDatasetPlanOpKind::DatasetNoop:
++            o << ",\"op\":\"dataset.noop\""
++              << ",\"dsn\":\"" << jsonEscape(op.dsn) << "\"";
++            break;
++    }
++    o << "}";
++    return o.str();
++}
++
++std::string makeHelperRequest(const std::string &action,
++                              const std::string &txnId,
++                              const std::vector<std::string> &ops) {
++    std::ostringstream o;
++    o << "{\"protocolVersion\":1,\"action\":\"" << jsonEscape(action)
++      << "\",\"transactionId\":\"" << jsonEscape(txnId)
++      << "\",\"operations\":[";
++    for (size_t i = 0; i < ops.size(); ++i) {
++        if (i) o << ",";
++        o << ops[i];
++    }
++    o << "]}";
++    return o.str();
++}
++
++bool writeAllFd(int fd, const std::string &data) {
++    size_t off = 0;
++    while (off < data.size()) {
++        ssize_t n = write(fd, data.data() + off, data.size() - off);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        off += (size_t)n;
++    }
++    return true;
++}
++
++bool runHelperProcess(const std::string &helperPath,
++                      const std::string &request,
++                      std::string &response,
++                      int &exitCode,
++                      std::string &err) {
++    response.clear();
++    exitCode = -1;
++    err.clear();
++    int inPipe[2] = {-1, -1};
++    int outPipe[2] = {-1, -1};
++    if (pipe(inPipe) != 0 || pipe(outPipe) != 0) {
++        err = "cannot create helper pipes";
++        if (inPipe[0] >= 0) { close(inPipe[0]); close(inPipe[1]); }
++        if (outPipe[0] >= 0) { close(outPipe[0]); close(outPipe[1]); }
++        return false;
++    }
++    pid_t pid = fork();
++    if (pid < 0) {
++        err = "cannot fork dataset helper";
++        close(inPipe[0]); close(inPipe[1]);
++        close(outPipe[0]); close(outPipe[1]);
++        return false;
++    }
++    if (pid == 0) {
++        close(inPipe[1]);
++        close(outPipe[0]);
++        if (dup2(inPipe[0], STDIN_FILENO) < 0 ||
++            dup2(outPipe[1], STDOUT_FILENO) < 0) {
++            _exit(126);
++        }
++        close(inPipe[0]);
++        close(outPipe[1]);
++        execl(helperPath.c_str(), helperPath.c_str(), (char *)NULL);
++        _exit(127);
++    }
++    close(inPipe[0]);
++    close(outPipe[1]);
++    bool writeOk = writeAllFd(inPipe[1], request);
++    close(inPipe[1]);
++    char buf[4096];
++    for (;;) {
++        ssize_t n = read(outPipe[0], buf, sizeof(buf));
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            break;
++        }
++        if (n == 0) break;
++        response.append(buf, (size_t)n);
++    }
++    close(outPipe[0]);
++    int status = 0;
++    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
++    if (WIFEXITED(status)) exitCode = WEXITSTATUS(status);
++    else exitCode = -1;
++    if (!writeOk) {
++        err = "failed writing helper request";
++        return false;
++    }
++    if (exitCode == 127) {
++        err = "cannot execute helper '" + helperPath + "'";
++        return false;
++    }
++    return true;
++}
++
++HelperResponse parseHelperResponse(const std::string &raw) {
++    HelperResponse resp;
++    JValue root;
++    JsonParser parser(raw);
++    if (!parser.parse(root)) {
++        resp.parseError = "invalid helper response JSON: " + parser.err;
++        return resp;
++    }
++    std::string err;
++    int protocolVersion = 0;
++    if (!getInt(root, "protocolVersion", "response", protocolVersion, true, err) ||
++        protocolVersion != 1) {
++        resp.parseError = err.empty() ? "unsupported helper protocolVersion" : err;
++        return resp;
++    }
++    if (!getStr(root, "status", "response", resp.status, true, err)) {
++        resp.parseError = err;
++        return resp;
++    }
++    const JValue *results = field(root, "results");
++    if (!results || results->type != JValue::ARR) {
++        resp.parseError = "helper response results must be an array";
++        return resp;
++    }
++    for (size_t i = 0; i < results->arr.size(); ++i) {
++        const JValue &rv = results->arr[i];
++        HelperOpResult r;
++        std::string where = "results[" + std::to_string(i) + "]";
++        if (!getStr(rv, "id", where, r.id, false, err) ||
++            !getStr(rv, "status", where, r.status, true, err) ||
++            !getStr(rv, "errorCode", where, r.errorCode, false, err) ||
++            !getStr(rv, "message", where, r.message, false, err)) {
++            resp.parseError = err;
++            return resp;
++        }
++        resp.results.push_back(std::move(r));
++    }
++    resp.parsed = true;
++    return resp;
++}
++
++void logHelperResponse(const char *phase, const HelperResponse &resp) {
++    if (!resp.parsed) {
++        rpmlog(RPMLOG_ERR, _("z/OS dataset %s: %s\n"), phase,
++               resp.parseError.c_str());
++        return;
++    }
++    int completed = 0, failed = 0, skipped = 0;
++    for (const auto &r : resp.results) {
++        if (r.status == "ok") {
++            ++completed;
++        } else if (r.status == "error") {
++            ++failed;
++            rpmlog(RPMLOG_ERR, _("z/OS dataset %s: operation %s failed [%s]: %s\n"),
++                   phase, r.id.c_str(),
++                   r.errorCode.empty() ? "INTERNAL_ERROR" : r.errorCode.c_str(),
++                   r.message.empty() ? "no diagnostic" : r.message.c_str());
++        } else if (r.status == "skipped") {
++            ++skipped;
++            if (r.errorCode == "NOT_RUN") {
++                rpmlog(RPMLOG_ERR, _("z/OS dataset %s: operation %s not run: %s\n"),
++                       phase, r.id.c_str(),
++                       r.message.empty() ? "previous failure" : r.message.c_str());
++            }
++        }
++    }
++    if (resp.status != "ok" || failed || completed + skipped + failed == 0) {
++        rpmlog(RPMLOG_ERR,
++               _("z/OS dataset %s failed: %d completed, %d failed, %d skipped\n"),
++               phase, completed, failed, skipped);
++    } else {
++        rpmlog(RPMLOG_DEBUG,
++               _("z/OS dataset %s completed: %d ok, %d skipped\n"),
++               phase, completed, skipped);
++    }
++}
++
++rpmRC invokeHelper(rpmts ts, ZdsTxnContext *ctx, const char *action,
++                   const std::vector<std::string> &ops, const char *phase) {
++    if (!ctx || ops.empty()) return RPMRC_OK;
++    std::string request = makeHelperRequest(action, ctx->txnId, ops);
++    std::string raw, err;
++    int exitCode = -1;
++    if (!runHelperProcess(ctx->helper, request, raw, exitCode, err)) {
++        rpmlog(RPMLOG_ERR, _("z/OS dataset %s: %s\n"), phase, err.c_str());
++        return RPMRC_FAIL;
++    }
++    HelperResponse resp = parseHelperResponse(raw);
++    bool ok = resp.ok();
++    if (!ok)
++        logHelperResponse(phase, resp);
++    else
++        rpmlog(RPMLOG_DEBUG, _("z/OS dataset %s completed successfully\n"), phase);
++    return ok ? RPMRC_OK : RPMRC_FAIL;
++}
++
++rpmRC applyOpsForFilter(rpmts ts, ZdsTxnContext *ctx,
++                        bool (*match)(const ZdsTxnOp &, const std::string &),
++                        const std::string &pkgName, const char *phase) {
++    if (!ctx) return RPMRC_OK;
++    if (rpmtsFlags(ts) & (RPMTRANS_FLAG_JUSTDB | RPMTRANS_FLAG_TEST))
++        return RPMRC_OK;
++    std::vector<std::string> ops;
++    std::vector<size_t> indexes;
++    for (size_t i = 0; i < ctx->ops.size(); ++i) {
++        const ZdsTxnOp &op = ctx->ops[i];
++        if (op.applied || op.helperOp.empty()) continue;
++        if (!match(op, pkgName)) continue;
++        ops.push_back(op.helperOp);
++        indexes.push_back(i);
++    }
++    if (ops.empty()) return RPMRC_OK;
++    rpmRC rc = invokeHelper(ts, ctx, "apply", ops, phase);
++    if (rc == RPMRC_OK) {
++        for (size_t ix : indexes) ctx->ops[ix].applied = true;
++    }
++    return rc;
++}
++
++bool matchCreate(const ZdsTxnOp &op, const std::string &) {
++    return op.kind == ZosDatasetPlanOpKind::DatasetCreate;
++}
++
++bool matchInstall(const ZdsTxnOp &op, const std::string &pkg) {
++    if (op.package != pkg) return false;
++    return op.kind == ZosDatasetPlanOpKind::MemberInstall ||
++           op.kind == ZosDatasetPlanOpKind::MemberReplace;
++}
++
++bool matchErase(const ZdsTxnOp &op, const std::string &pkg) {
++    if (op.package != pkg) return false;
++    return op.kind == ZosDatasetPlanOpKind::MemberRemove ||
++           op.kind == ZosDatasetPlanOpKind::DatasetDrop;
++}
++
++} /* anonymous namespace */
++
++rpmRC rpmzdsTxnPreflight(rpmts ts) {
++    if (!ts) return RPMRC_FAIL;
++    if (ts->zdsTxn) {
++        rpmzdsTxnEnd(ts);
++    }
++
++    const std::string root = getDatasetRoot();
++    std::vector<ZosDatasetPackage> installed;
++    if (zosDatasetLoadInstalled(ts, root, installed) != RPMRC_OK) {
++        rpmlog(RPMLOG_ERR, _("cannot load installed z/OS dataset ownership\n"));
++        return RPMRC_FAIL;
++    }
++
++    std::vector<ZosDatasetPackage> incoming;
++    std::vector<std::string> eraseNames;
++    std::map<std::string, std::string> ownershipByPkg;
++    rpmtsi pi = rpmtsiInit(ts);
++    rpmte p;
++    while ((p = rpmtsiNext(pi, TR_ADDED)) != NULL) {
++        Header h = rpmteHeader(p);
++        bool closeFd = false;
++        if (!h) {
++            FD_t fd = (FD_t)rpmtsNotify(ts, p, RPMCALLBACK_INST_OPEN_FILE, 0, 0);
++            if (fd) {
++                closeFd = true;
++                (void)rpmReadPackageFile(ts, fd, rpmteNEVRA(p), &h);
++            }
++        }
++        if (closeFd)
++            rpmtsNotify(ts, p, RPMCALLBACK_INST_CLOSE_FILE, 0, 0);
++        if (!h) {
++            rpmlog(RPMLOG_ERR, _("cannot read package header for %s\n"), rpmteNEVRA(p));
++            rpmtsiFree(pi);
++            return RPMRC_FAIL;
++        }
++        ZosDatasetPackage pkg;
++        std::string err;
++        rpmRC rc = zosDatasetPackageFromHeader(h, root, pkg, err);
++        headerFree(h);
++        if (rc == RPMRC_OK) {
++            ownershipByPkg[pkg.name] = zosDatasetOwnershipToJson(pkg.ownership);
++            incoming.push_back(std::move(pkg));
++        } else if (rc != RPMRC_NOTFOUND) {
++            rpmlog(RPMLOG_ERR, _("cannot parse z/OS dataset metadata for %s: %s\n"),
++                   rpmteNEVRA(p), err.c_str());
++            rpmtsiFree(pi);
++            return RPMRC_FAIL;
++        }
++    }
++    rpmtsiFree(pi);
++    pi = rpmtsiInit(ts);
++    while ((p = rpmtsiNext(pi, TR_REMOVED)) != NULL) {
++        const char *n = rpmteN(p);
++        if (n && *n) eraseNames.push_back(n);
++    }
++    rpmtsiFree(pi);
++
++    ZosDatasetPlanRequest req;
++    req.root = root;
++    req.installed = std::move(installed);
++    req.install = std::move(incoming);
++    req.erase = std::move(eraseNames);
++
++    rpmlog(RPMLOG_DEBUG,
++           _("z/OS dataset preflight: installed=%zu incoming=%zu erase=%zu\n"),
++           req.installed.size(), req.install.size(), req.erase.size());
++    ZosDatasetPlan plan = zosDatasetPlanTransaction(req);
++    rpmlog(RPMLOG_DEBUG, _("z/OS dataset preflight: plan ok=%d operations=%zu issues=%zu\n"),
++           plan.ok ? 1 : 0, plan.operations.size(), plan.issues.size());
++    if (!plan.ok) {
++        for (const auto &issue : plan.issues) {
++            rpmlog(RPMLOG_ERR, _("z/OS dataset plan conflict [%s]: %s\n"),
++                   issue.code.c_str(), issue.message.c_str());
++        }
++        return RPMRC_FAIL;
++    }
++    if (plan.operations.empty()) return RPMRC_OK;
++
++    ZdsTxnContext *ctx = new ZdsTxnContext();
++    ctx->root = root;
++    ctx->helper = findHelperPath();
++    ctx->txnId = "rpm-" + std::to_string((unsigned long long)rpmtsGetTid(ts));
++    ctx->ownershipByPkg = std::move(ownershipByPkg);
++
++    std::vector<std::string> preflightOps;
++    for (size_t i = 0; i < plan.operations.size(); ++i) {
++        const ZosDatasetPlanOp &op = plan.operations[i];
++        if (op.kind == ZosDatasetPlanOpKind::DatasetNoop) continue;
++        std::string id = "op" + std::to_string(i);
++        std::string helperOp = makeHelperOp(ts, id, op);
++        preflightOps.push_back(helperOp);
++        ZdsTxnOp ctxOp;
++        ctxOp.kind = op.kind;
++        ctxOp.package = op.package;
++        ctxOp.helperOp = std::move(helperOp);
++        ctx->ops.push_back(std::move(ctxOp));
++    }
++    if (preflightOps.empty()) {
++        delete ctx;
++        return RPMRC_OK;
++    }
++
++    rpmRC rc = invokeHelper(ts, ctx, "plan", preflightOps, "preflight");
++    if (rc != RPMRC_OK) {
++        delete ctx;
++        return rc;
++    }
++    ts->zdsTxn = ctx;
++    return RPMRC_OK;
++}
++
++rpmRC rpmzdsTxnApplyCreates(rpmts ts) {
++    if (!ts || !ts->zdsTxn) return RPMRC_OK;
++    ZdsTxnContext *ctx = static_cast<ZdsTxnContext *>(ts->zdsTxn);
++    return applyOpsForFilter(ts, ctx, matchCreate, "", "allocate");
++}
++
++rpmRC rpmzdsTxnApplyInstall(rpmts ts, rpmte te) {
++    if (!ts || !ts->zdsTxn || !te) return RPMRC_OK;
++    ZdsTxnContext *ctx = static_cast<ZdsTxnContext *>(ts->zdsTxn);
++    const char *name = rpmteN(te);
++    return applyOpsForFilter(ts, ctx, matchInstall, name ? name : "", "install");
++}
++
++rpmRC rpmzdsTxnApplyErase(rpmts ts, rpmte te) {
++    if (!ts || !ts->zdsTxn || !te) return RPMRC_OK;
++    ZdsTxnContext *ctx = static_cast<ZdsTxnContext *>(ts->zdsTxn);
++    const char *name = rpmteN(te);
++    return applyOpsForFilter(ts, ctx, matchErase, name ? name : "", "erase");
++}
++
++rpmRC rpmzdsTxnWriteOwnership(rpmts ts, rpmte te, Header h) {
++    if (!ts || !ts->zdsTxn || !te || !h) return RPMRC_OK;
++    ZdsTxnContext *ctx = static_cast<ZdsTxnContext *>(ts->zdsTxn);
++    const char *name = rpmteN(te);
++    if (!name) return RPMRC_OK;
++    auto it = ctx->ownershipByPkg.find(name);
++    if (it == ctx->ownershipByPkg.end()) return RPMRC_OK;
++    if (headerPutString(h, RPMTAG_ZOS_DATASET_OWNERSHIP, it->second.c_str()) != 1) {
++        rpmlog(RPMLOG_ERR,
++               _("cannot store z/OS dataset ownership metadata for %s\n"),
++               rpmteNEVRA(te));
++        return RPMRC_FAIL;
++    }
++    return RPMRC_OK;
++}
++
++void rpmzdsTxnEnd(rpmts ts) {
++    if (!ts || !ts->zdsTxn) return;
++    ZdsTxnContext *ctx = static_cast<ZdsTxnContext *>(ts->zdsTxn);
++    delete ctx;
++    ts->zdsTxn = nullptr;
++}

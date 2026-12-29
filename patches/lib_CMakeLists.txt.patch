@@ -1,5 +1,5 @@
 diff --git a/lib/CMakeLists.txt b/lib/CMakeLists.txt
-index 79e5d10..ebb34fa 100644
+index 79e5d10..f315319 100644
 --- a/lib/CMakeLists.txt
 +++ b/lib/CMakeLists.txt
 @@ -1,4 +1,4 @@
@@ -12,7 +12,7 @@ index 79e5d10..ebb34fa 100644
  	rpmchroot.cc rpmchroot.hh
  	rpmplugins.cc rpmplugins.hh rpmug.cc rpmug.hh
  	rpmtriggers.hh rpmtriggers.cc rpmvs.cc rpmvs.hh
-+	rpmzdataset.cc rpmzdataset.hh
++	rpmzdataset.cc rpmzdataset.hh rpmzjson.hh rpmzds.cc rpmzds.hh
  )
  
  if(ENABLE_SQLITE)

@@ -1,0 +1,47 @@
+diff --git a/lib/psm.cc b/lib/psm.cc
+index 03c50ee..b111ba1 100644
+--- a/lib/psm.cc
++++ b/lib/psm.cc
+@@ -22,7 +22,8 @@
+ #include "fsm.hh"		/* XXX CPIO_FOO/FSM_FOO constants */
+ #include "rpmchroot.hh"
+ #include "rpmfi_internal.hh" /* XXX replaced/states... */
+-#include "rpmte_internal.hh"	/* XXX internal apis */
++#include "rpmte_internal.hh"
++#include "rpmzds.hh"	/* XXX internal apis */
+ #include "rpmdb_internal.hh" /* rpmdbAdd/Remove */
+ #include "rpmts_internal.hh" /* rpmtsPlugins() etc */
+ #include "rpmds_internal.hh" /* rpmdsFilterTi() */
+@@ -744,6 +745,12 @@ static rpmRC dbAdd(rpmts ts, rpmte te)
+     if (auxh)
+ 	mergeAux(auxh, h);
+ 
++    if (rpmzdsTxnWriteOwnership(ts, te, h) != RPMRC_OK) {
++	headerFree(auxh);
++	headerFree(h);
++	return RPMRC_FAIL;
++    }
++
+     (void) rpmswEnter(rpmtsOp(ts, RPMTS_OP_DBADD), 0);
+     rc = (rpmdbAdd(rpmtsGetRdb(ts), h) == 0) ? RPMRC_OK : RPMRC_FAIL;
+     (void) rpmswExit(rpmtsOp(ts, RPMTS_OP_DBADD), 0);
+@@ -876,6 +883,9 @@ static rpmRC rpmPackageInstall(rpmts ts, rpmpsm psm)
+ 	}
+ 	if (rc) break;
+ 
++	rc = rpmzdsTxnApplyInstall(ts, psm->te);
++	if (rc) break;
++
+ 	if (!(rpmtsFlags(ts) & RPMTRANS_FLAG_NODB)) {
+ 	    /*
+ 	     * If this package has already been installed, remove it from
+@@ -982,6 +992,9 @@ static rpmRC rpmPackageErase(rpmts ts, rpmpsm psm)
+ 	    if (rc) break;
+ 	}
+ 
++	rc = rpmzdsTxnApplyErase(ts, psm->te);
++	if (rc) break;
++
+ 	rc = rpmChrootIn() ? RPMRC_FAIL : RPMRC_OK;
+ 	if (rc == RPMRC_OK) {
+ 	    rc = rpmpsmRemove(psm);

@@ -1,0 +1,20 @@
+diff --git a/lib/rpmts.cc b/lib/rpmts.cc
+index 57d4936..7d57c25 100644
+--- a/lib/rpmts.cc
++++ b/lib/rpmts.cc
+@@ -29,6 +29,7 @@
+ #include "rpmchroot.hh"
+ #include "rpmplugins.hh"
+ #include "rpmts_internal.hh"
++#include "rpmzds.hh"
+ #include "rpmte_internal.hh"
+ #include "rpmlog_internal.hh"
+ #include "misc.hh"
+@@ -634,6 +635,7 @@ rpmts rpmtsFree(rpmts ts)
+ 
+     ts->plugins = rpmpluginsFree(ts->plugins);
+ 
++    rpmzdsTxnEnd(ts);
+     rpmtriggersFree(ts->trigs2run);
+     rpmlogReset((uint64_t) ts);
+ 

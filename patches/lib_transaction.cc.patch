@@ -1,0 +1,46 @@
+diff --git a/lib/transaction.cc b/lib/transaction.cc
+index 4d8ba53..5f3e839 100644
+--- a/lib/transaction.cc
++++ b/lib/transaction.cc
+@@ -45,6 +45,7 @@
+ #include "rpmtriggers.hh"
+ 
+ #include "rpmplugins.hh"
++#include "rpmzds.hh"
+ 
+ #include "debug.h"
+ 
+@@ -1853,6 +1854,12 @@ int rpmtsRun(rpmts ts, rpmps okProbs, rpmprobFilterFlags ignoreSet)
+ 	goto exit;
+     }
+ 
++    /* Plan and preflight z/OS dataset/member operations before mutation. */
++    if (rpmzdsTxnPreflight(ts) != RPMRC_OK) {
++        rc = -1;
++        goto exit;
++    }
++
+     /* Free up memory taken by problem sets */
+     tsprobs = rpmpsFree(tsprobs);
+     rpmtsCleanProblems(ts);
+@@ -1877,6 +1884,12 @@ int rpmtsRun(rpmts ts, rpmps okProbs, rpmprobFilterFlags ignoreSet)
+ 	runTransScripts(ts, PKG_TRANSFILETRIGGERUN);
+     }
+ 
++    /* Allocate transaction-owned datasets before package payload extraction. */
++    if (rpmzdsTxnApplyCreates(ts) != RPMRC_OK) {
++        rc = -1;
++        goto exit;
++    }
++
+     /* Actually install and remove packages */
+     nfailed = rpmtsProcess(ts);
+ 
+@@ -1910,6 +1923,7 @@ exit:
+     /* Run post transaction hook for all plugins */
+     if (TsmPreDone) /* If TsmPre hook has been called, call the TsmPost hook */
+ 	rpmpluginsCallTsmPost(rpmtsPlugins(ts), ts, rc);
++    rpmzdsTxnEnd(ts);
+ 
+     /* Finish up... */
+     if (!(rpmtsFlags(ts) & RPMTRANS_FLAG_TEST) && nfailed >= 0) {

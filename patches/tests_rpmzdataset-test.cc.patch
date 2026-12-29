@@ -1,9 +1,9 @@
 diff --git a/tests/rpmzdataset-test.cc b/tests/rpmzdataset-test.cc
 new file mode 100644
-index 0000000..c4fd6da
+index 0000000..8fdc09b
 --- /dev/null
 +++ b/tests/rpmzdataset-test.cc
-@@ -0,0 +1,630 @@
+@@ -0,0 +1,633 @@
 +#include "rpmzdataset.hh"
 +
 +#include <cstdio>
@@ -307,9 +307,11 @@ index 0000000..c4fd6da
 +        obs.exists = true;
 +        foreignReq.observations["PKG.AAA.SRC"] = obs;
 +        ZosDatasetPlan foreignPlan = zosDatasetPlanTransaction(foreignReq);
-+        check(!foreignPlan.ok, "owning an existing unowned dataset fails");
-+        check(hasIssue(foreignPlan, "DATASET_FOREIGN_CONFLICT"),
-+              "unowned dataset reports DATASET_FOREIGN_CONFLICT");
++        check(foreignPlan.ok, "owning an existing unowned compatible dataset succeeds");
++        check(hasOp(foreignPlan, ZosDatasetPlanOpKind::DatasetCreate, "PKG.AAA.SRC"),
++              "existing unowned dataset gets create-or-adopt operation");
++        check(!hasIssue(foreignPlan, "DATASET_FOREIGN_CONFLICT"),
++              "unowned dataset no longer reports foreign conflict");
 +
 +        LibSpec sharedUse;
 +        sharedUse.scope = "shared";
@@ -338,9 +340,9 @@ index 0000000..c4fd6da
 +        collisionReq.install.push_back(collisionPkg);
 +        collisionReq.observations["PKG.SRC"] = preserveObs;
 +        ZosDatasetPlan collisionPlan = zosDatasetPlanTransaction(collisionReq);
-+        check(!collisionPlan.ok, "overwriting foreign member fails");
-+        check(hasIssue(collisionPlan, "FOREIGN_MEMBER_CONFLICT"),
-+              "foreign member collision reported");
++        check(collisionPlan.ok, "overwriting unowned/foreign same-name member follows file semantics");
++        check(!hasIssue(collisionPlan, "FOREIGN_MEMBER_CONFLICT"),
++              "foreign same-name member no longer blocks install");
 +    }
 +
 +    /* 7. Erase drops RPM-owned dataset unless foreign members remain. */
@@ -571,6 +573,7 @@ index 0000000..c4fd6da
 +        check(resolved.libraries.size() == 1 &&
 +              resolved.libraries[0].dsn == "PKG.BRW.SRC" &&
 +              resolved.libraries[0].members.size() == 1 &&
++              resolved.libraries[0].members[0].encoding == "binary" &&
 +              resolved.libraries[0].members[0].digest == "sha256:abc",
 +              "resolved ownership has default DSN and member metadata");
 +

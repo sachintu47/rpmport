@@ -1,9 +1,9 @@
 diff --git a/lib/rpmzdataset.hh b/lib/rpmzdataset.hh
 new file mode 100644
-index 0000000..7bcc7ac
+index 0000000..d4af393
 --- /dev/null
 +++ b/lib/rpmzdataset.hh
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,190 @@
 +#ifndef _RPM_ZOS_DATASET_PLAN_HH
 +#define _RPM_ZOS_DATASET_PLAN_HH
 +
@@ -73,6 +73,7 @@ index 0000000..7bcc7ac
 +struct ZosDatasetOwnedMember {
 +    std::string name;
 +    std::string payload;
++    std::string encoding;
 +    std::string digest;
 +    long long size = -1;
 +};
@@ -127,6 +128,7 @@ index 0000000..7bcc7ac
 +    std::string dsn;
 +    std::string member;
 +    std::string payload;
++    std::string encoding;
 +    std::string digest;
 +    long long size = -1;
 +    ZosDatasetAllocation allocation;
